@@ -286,7 +286,7 @@ export class GS1encoder {
             mountPoint = '/gs1-host-' + this._nodefsMounts.size;
             try { FS.mkdir(mountPoint); }
             catch (e) { if (!e || e.code !== 'EEXIST') throw e; }
-            FS.mount(FS.filesystems.NODEFS, { root: hostDir }, mountPoint);
+            FS.mount(this.module.NODEFS, { root: hostDir }, mountPoint);
             this._nodefsMounts.set(hostDir, mountPoint);
         }
         return mountPoint + '/' + file;
@@ -839,7 +839,7 @@ GS1encoder.symbology = Object.freeze(symbology);
  * @property {Validation} RequisiteAIs Mandatory associations between AIs
  * @property {Validation} RepeatedAIs Repeated AIs having same value (locked: always enabled)
  * @property {Validation} DigSigSerialKey Serialisation qualifier AIs must be present with Digital Signature (locked: always enabled)
- * @property {Validation} UnknownAInotDLattr Unknown AIs not permitted as GS1 DL URI data attributes
+ * @property {Validation} UnknownAInotDLattr Unknown AIs not permitted as GS1 DL URI data attributes. When disabled, URIs may be accepted or generated that do not conform to the GS1 DL URI syntax, which admits only assigned AIs as data attributes
  * @property {Validation} NUMVALIDATIONS Value is the number of validations
  * @readonly
  */

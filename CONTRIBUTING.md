@@ -589,7 +589,8 @@ make -j $(nproc) fuzzer-ais
 
 The build automatically seeds empty corpus directories by extracting quoted
 strings from test source files and merging them via LibFuzzer's `-merge=1`
-mode. This provides meaningful starting inputs derived from unit tests.
+mode. This provides meaningful starting inputs derived from unit tests. Each
+seed is first run through its target, and the build fails on any finding.
 
 Run a fuzzer (command printed after build):
 
@@ -600,6 +601,14 @@ ASAN_OPTIONS="symbolize=1 detect_leaks=1" ./build-fuzzer/gs1encoders-fuzzer-ais 
 # Job mode
 ASAN_OPTIONS="symbolize=1 detect_leaks=1" ./build-fuzzer/gs1encoders-fuzzer-ais \
     -jobs=$(nproc) -workers=$(nproc) corpus-ais
+```
+
+To build and seed the fuzzers and run each one briefly, as CI does, failing
+if any reports a problem:
+
+```bash
+make -j $(nproc) fuzz                       # 20 seconds per fuzzer
+make -j $(nproc) fuzz FUZZER_TIME=300       # Longer run
 ```
 
 To regenerate seeds for an existing corpus, delete the corpus directory first.
@@ -681,21 +690,24 @@ make -C src/c-lib docs           # All documentation
 
 GitHub Actions workflow (`.github/workflows/gs1encoders.yml`) runs:
 
-- Linux CI with gcc (`-fanalyzer`) and clang (ASAN+LSAN+UBSAN)
+- Linux CI with gcc (`-fanalyzer`) and clang (ASAN+LSAN+UBSAN, including the integer sanitizer)
 - MemorySanitizer build (clang+MSAN) on Linux
 - Valgrind memcheck on Linux
-- Fuzzer build (clang+ASAN+LSAN+UBSAN+libFuzzer), which also seeds each corpus and so runs every seed through its target
+- Fuzzing (clang+ASAN+LSAN+UBSAN+libFuzzer): builds the fuzzers, seeds each corpus and runs each fuzzer briefly, failing on any finding
+- 32-bit Linux CI with gcc and clang (sanitizers), including a brief run of each fuzzer
 - Compile-time configuration macros: the test suite with each of `EXCLUDE_SYNTAX_DICTIONARY_LOADER` and `EXCLUDE_EMBEDDED_AI_TABLE`,
   and a check that defining both is rejected
 - Windows CI with MSVC (warnings-as-errors, x64 Release)
 - macOS CI with clang (ASAN+UBSAN; no LSAN on macOS)
-- C++17 wrapper test binary (`test-cpp`) under each of the above sanitizer/valgrind/MSVC configurations
+- C++17 wrapper test binary (`test-cpp`) under each of the above configurations, except MSAN which requires an instrumented C++ standard library
 - Static analysis (scan-build, cppcheck, IWYU)
 - Code coverage with a hard 100%-line-coverage gate (`lcov --fail-under-lines 100`); HTML report uploaded as an artifact
 - ABI compatibility check vs the latest release tag (`abi-dumper` + `abi-compliance-checker`)
 - Java wrapper tests on Linux, macOS, Windows
 - Swift package tests on macOS
-- WebAssembly + asm.js builds and Node.js tests
+- WebAssembly + asm.js builds and Node.js tests, using the Emscripten release pinned by `EMSDK_VERSION`;
+  the separate "Latest Emscripten" workflow runs the same builds and tests weekly with the latest release,
+  indicating when the pin can be raised
 - iOS and Android app builds
 
 Jobs that run the test suite exercise it twice — once with `GS1_TEST_SYNDICT`

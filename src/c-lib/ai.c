@@ -111,7 +111,7 @@ static inline __ATTR_PURE uint8_t aiLengthByPrefix(const gs1_encoder* const ctx,
 
 bool gs1_setAItable(gs1_encoder* const ctx, struct aiEntry *aiTable) {
 
-	struct aiEntry *e;
+	const struct aiEntry *e;
 
 #ifndef EXCLUDE_EMBEDDED_AI_TABLE
 redo:
@@ -1556,7 +1556,10 @@ void test_ai_linters(void) {
 		{ "(10) ",						GS1_LINTER_INVALID_CSET82_CHARACTER },
 		{ "(8010)123456_",					GS1_LINTER_INVALID_CSET39_CHARACTER },
 		{ "(8030)ABC:123",					GS1_LINTER_INVALID_CSET64_CHARACTER },
-		{ "(8030)123=",						GS1_LINTER_INVALID_CSET64_PADDING },
+		{ "(8030)12=",						GS1_LINTER_INVALID_CSET64_PADDING },
+		{ "(8030)12345",					GS1_LINTER_INVALID_CSET64_LENGTH },
+		{ "(8030)123=",						GS1_LINTER_INVALID_CSET64_ENCODING },
+		{ "(8030)12w=",						GS1_LINTER_OK },
 		{ "(00)123456789012345670",				GS1_LINTER_INCORRECT_CHECK_DIGIT },
 		{ "(00)123456789012345675",				GS1_LINTER_OK },
 //		GS1_LINTER_TOO_SHORT_FOR_CHECK_DIGIT			No variable-length csum components at present
@@ -1662,6 +1665,8 @@ void test_ai_linters(void) {
 //		GS1_LINTER_LATLONG_INVALID_LENGTH			Parse-time length checks prevent this
 		{ "(4309)18000000010000000000",				GS1_LINTER_INVALID_LATITUDE },
 		{ "(4309)00000000003600000001",				GS1_LINTER_INVALID_LONGITUDE },
+		{ "(4309)42949672960000000000",				GS1_LINTER_INVALID_LATITUDE },	// Wraps to 0 in 32 bits
+		{ "(4309)00000000009999999999",				GS1_LINTER_INVALID_LONGITUDE },	// Wraps into range in 32 bits
 		{ "(4330)000000X",					GS1_LINTER_NOT_HYPHEN },
 		{ "(7252)5",						GS1_LINTER_INVALID_BIOLOGICAL_SEX_CODE },
 		{ "(7258)111",						GS1_LINTER_POSITION_IN_SEQUENCE_MALFORMED },
@@ -2181,20 +2186,20 @@ void test_ai_validateAIs(void) {
 	test_validateAIs(OK, validateAIrequisites, "(01)12345678901231(3925)12599(3695)654321");
 
 	// (8030) req=00,01+21,253,255,8003,8004,8006+21,8010+8011,8017,8018
-	test_validateAIs(REQUIRED_AIS_NOT_SATISFIED, validateAIrequisites, "(8030)DIGSIG");
-	test_validateAIs(OK, validateAIrequisites, "(8030)DIGSIG(00)123456789012345675");
-	test_validateAIs(REQUIRED_AIS_NOT_SATISFIED, validateAIrequisites, "(8030)DIGSIG(01)12345678901231");
-	test_validateAIs(OK, validateAIrequisites, "(8030)DIGSIG(01)12345678901231(21)ABC123");
-	test_validateAIs(OK, validateAIrequisites, "(8030)DIGSIG(253)1234567890128X");
-	test_validateAIs(OK, validateAIrequisites, "(8030)DIGSIG(255)12345678901280");
-	test_validateAIs(OK, validateAIrequisites, "(8030)DIGSIG(8003)01234567890128X");
-	test_validateAIs(OK, validateAIrequisites, "(8030)DIGSIG(8004)01234567890");
-	test_validateAIs(REQUIRED_AIS_NOT_SATISFIED, validateAIrequisites, "(8030)DIGSIG(8006)123456789012310102");
-	test_validateAIs(OK, validateAIrequisites, "(8030)DIGSIG(8006)123456789012310102(21)ABC123");
-	test_validateAIs(REQUIRED_AIS_NOT_SATISFIED, validateAIrequisites, "(8030)DIGSIG(8010)1234567890");
-	test_validateAIs(OK, validateAIrequisites, "(8030)DIGSIG(8010)1234567890(8011)123456789012");
-	test_validateAIs(OK, validateAIrequisites, "(8030)DIGSIG(8017)123456789012345675");
-	test_validateAIs(OK, validateAIrequisites, "(8030)DIGSIG(8018)123456789012345675");
+	test_validateAIs(REQUIRED_AIS_NOT_SATISFIED, validateAIrequisites, "(8030)DIGSIGNATURE");
+	test_validateAIs(OK, validateAIrequisites, "(8030)DIGSIGNATURE(00)123456789012345675");
+	test_validateAIs(REQUIRED_AIS_NOT_SATISFIED, validateAIrequisites, "(8030)DIGSIGNATURE(01)12345678901231");
+	test_validateAIs(OK, validateAIrequisites, "(8030)DIGSIGNATURE(01)12345678901231(21)ABC123");
+	test_validateAIs(OK, validateAIrequisites, "(8030)DIGSIGNATURE(253)1234567890128X");
+	test_validateAIs(OK, validateAIrequisites, "(8030)DIGSIGNATURE(255)12345678901280");
+	test_validateAIs(OK, validateAIrequisites, "(8030)DIGSIGNATURE(8003)01234567890128X");
+	test_validateAIs(OK, validateAIrequisites, "(8030)DIGSIGNATURE(8004)01234567890");
+	test_validateAIs(REQUIRED_AIS_NOT_SATISFIED, validateAIrequisites, "(8030)DIGSIGNATURE(8006)123456789012310102");
+	test_validateAIs(OK, validateAIrequisites, "(8030)DIGSIGNATURE(8006)123456789012310102(21)ABC123");
+	test_validateAIs(REQUIRED_AIS_NOT_SATISFIED, validateAIrequisites, "(8030)DIGSIGNATURE(8010)1234567890");
+	test_validateAIs(OK, validateAIrequisites, "(8030)DIGSIGNATURE(8010)1234567890(8011)123456789012");
+	test_validateAIs(OK, validateAIrequisites, "(8030)DIGSIGNATURE(8017)123456789012345675");
+	test_validateAIs(OK, validateAIrequisites, "(8030)DIGSIGNATURE(8018)123456789012345675");
 
 
 	/*
@@ -2203,16 +2208,16 @@ void test_ai_validateAIs(void) {
 	 */
 
 	test_validateAIs(OK, validateDigSigRequiresSerialisedKey, "(253)1234567890128");
-	test_validateAIs(SERIAL_NOT_PRESENT, validateDigSigRequiresSerialisedKey, "(253)1234567890128(8030)ABC123");
-	test_validateAIs(OK, validateDigSigRequiresSerialisedKey, "(253)1234567890128X(8030)ABC123");
+	test_validateAIs(SERIAL_NOT_PRESENT, validateDigSigRequiresSerialisedKey, "(253)1234567890128(8030)ABCD1234");
+	test_validateAIs(OK, validateDigSigRequiresSerialisedKey, "(253)1234567890128X(8030)ABCD1234");
 
 	test_validateAIs(OK, validateDigSigRequiresSerialisedKey, "(255)1234567890128");
-	test_validateAIs(SERIAL_NOT_PRESENT, validateDigSigRequiresSerialisedKey, "(255)1234567890128(8030)ABC123");
-	test_validateAIs(OK, validateDigSigRequiresSerialisedKey, "(255)12345678901280(8030)ABC123");
+	test_validateAIs(SERIAL_NOT_PRESENT, validateDigSigRequiresSerialisedKey, "(255)1234567890128(8030)ABCD1234");
+	test_validateAIs(OK, validateDigSigRequiresSerialisedKey, "(255)12345678901280(8030)ABCD1234");
 
 	test_validateAIs(OK, validateDigSigRequiresSerialisedKey, "(8003)01234567890128");
-	test_validateAIs(SERIAL_NOT_PRESENT, validateDigSigRequiresSerialisedKey, "(8003)01234567890128(8030)ABC123");
-	test_validateAIs(OK, validateDigSigRequiresSerialisedKey, "(8003)01234567890128X(8030)ABC123");
+	test_validateAIs(SERIAL_NOT_PRESENT, validateDigSigRequiresSerialisedKey, "(8003)01234567890128(8030)ABCD1234");
+	test_validateAIs(OK, validateDigSigRequiresSerialisedKey, "(8003)01234567890128X(8030)ABCD1234");
 
 #undef test_validateAIs
 

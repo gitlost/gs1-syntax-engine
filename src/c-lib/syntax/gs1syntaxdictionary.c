@@ -136,7 +136,7 @@ gs1_linter_t gs1_linter_from_name(const char* const name) {
  */
 #ifdef GS1_LINTER_ERR_STR_EN
 
-GS1_SYNTAX_DICTIONARY_API const char *gs1_lint_err_str[] = {
+GS1_SYNTAX_DICTIONARY_EXPORT const char *gs1_lint_err_str[] = {
 	"No issues were detected by the linter.",
 	"A non-digit character was found where a digit is expected.",
 	"A non-CSET 82 character was found where a CSET 82 character is expected.",
@@ -261,6 +261,8 @@ GS1_SYNTAX_DICTIONARY_API const char *gs1_lint_err_str[] = {
 	"A valid PackageTypeCode is required.",
 	"The component is shorter than the minimum length GS1 Company Prefix.",
 	"The IBAN is too long.",
+	"The CSET 64 data has a length that no encoding produces.",
+	"The final CSET 64 character has unused bits that are not zero.",
 };
 
 #endif  /* GS1_LINTER_ERR_STR_EN */

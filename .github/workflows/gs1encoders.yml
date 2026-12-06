@@ -8,6 +8,13 @@ on:
 permissions:
   contents: read
 
+env:
+  # Emscripten release used for the WASM builds, matching EMSDK_VERSION in
+  # src/c-lib/Makefile. Pinned so that a release whose bundled binaryen does
+  # not match its emcc cannot break the build; the emsdk-latest workflow
+  # reports when a newer release builds cleanly.
+  EMSDK_VERSION: 7.0.1
+
 jobs:
 
   #
@@ -227,8 +234,58 @@ jobs:
           # For llvm-symbolizer and lld
           sudo apt-get -y --no-install-recommends install llvm lld
 
-          echo '::group::Build fuzzers and seed their corpora (clang+ASAN+LSAN+UBSAN+libFuzzer)'
-          make -C src/c-lib -j "$(nproc)" fuzzer
+          echo '::group::Build fuzzers, seed their corpora and run each briefly (clang+ASAN+LSAN+UBSAN+libFuzzer)'
+          make -C src/c-lib -j "$(nproc)" fuzz
+          echo '::endgroup::'
+
+  #
+  #  32-bit build, where long and size_t are 32 bits wide, so that
+  #  arithmetic that only overflows on such platforms is exercised under
+  #  the sanitizers and by the fuzzers
+  #
+  ci-32bit:
+
+    runs-on: ubuntu-latest
+
+    steps:
+
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+
+      - name: 32-bit CI
+        run: |
+
+          # 32-bit libc and the 32-bit sanitizer and fuzzer runtimes, and
+          # for llvm-symbolizer and lld
+          sudo apt-get update
+          sudo apt-get -y --no-install-recommends install \
+            gcc-multilib g++-multilib libclang-rt-dev llvm lld
+
+          echo '::group::C tests with external Syntax Dictionary (gcc, 32-bit)'
+          GS1_TEST_SYNDICT=$(pwd)/src/c-lib/gs1-syntax-dictionary.txt \
+            make -C src/c-lib -j "$(nproc)" test \
+              CC=gcc EXTRA_CFLAGS=-m32 SLOW_TESTS=yes
+          echo '::endgroup::'
+
+          echo '::group::C tests with embedded AI table (gcc, 32-bit)'
+          make -C src/c-lib -j "$(nproc)" test \
+            CC=gcc EXTRA_CFLAGS=-m32 SLOW_TESTS=yes
+          echo '::endgroup::'
+
+          echo '::group::C tests with external Syntax Dictionary (clang+ASAN+LSAN+UBSAN, 32-bit)'
+          GS1_TEST_SYNDICT=$(pwd)/src/c-lib/gs1-syntax-dictionary.txt \
+            make -C src/c-lib -j "$(nproc)" test \
+              SANITIZE=yes EXTRA_CFLAGS=-m32 SLOW_TESTS=yes
+          echo '::endgroup::'
+
+          echo '::group::C tests with embedded AI table (clang+ASAN+LSAN+UBSAN, 32-bit)'
+          make -C src/c-lib -j "$(nproc)" test \
+            SANITIZE=yes EXTRA_CFLAGS=-m32 SLOW_TESTS=yes
+          echo '::endgroup::'
+
+          echo '::group::Fuzzers (clang+ASAN+LSAN+UBSAN+libFuzzer, 32-bit)'
+          make -C src/c-lib -j "$(nproc)" fuzz EXTRA_CFLAGS=-m32
           echo '::endgroup::'
 
   ci-build-options:
@@ -557,7 +614,12 @@ jobs:
           # the check, although it is unreachable through the public API. Skip
           # the private struct so changes reachable only through it are ignored;
           # public types (declared in gs1encoders.h) remain checked.
-          printf '<skip_types>\ngs1_encoder\n</skip_types>\n' > abi-filter.xml
+          #
+          # gs1_lint_err_str is exported from the vendored Syntax Dictionary
+          # linters but is not declared in gs1encoders.h. It grows whenever a
+          # linter error is added, which the checker reports as a change in
+          # the size of global data. Skip it, as it is not public API.
+          printf '<skip_types>\ngs1_encoder\n</skip_types>\n<skip_symbols>\ngs1_lint_err_str\n</skip_symbols>\n' > abi-filter.xml
           abi-compliance-checker -l libgs1encoders \
             -old baseline.dump -new current.dump \
             -filter abi-filter.xml
@@ -693,6 +755,8 @@ jobs:
     steps:
 
       - uses: mymindstorm/setup-emsdk@v16
+        with:
+          version: ${{ env.EMSDK_VERSION }}
 
       - uses: actions/checkout@v6
         with:
@@ -749,6 +813,8 @@ jobs:
     steps:
 
       - uses: mymindstorm/setup-emsdk@v16
+        with:
+          version: ${{ env.EMSDK_VERSION }}
 
       - uses: actions/checkout@v6
         with:
@@ -1055,6 +1121,8 @@ jobs:
     steps:
 
       - uses: mymindstorm/setup-emsdk@v16
+        with:
+          version: ${{ env.EMSDK_VERSION }}
 
       - uses: actions/checkout@v6
         with:
@@ -1091,6 +1159,8 @@ jobs:
     steps:
 
       - uses: mymindstorm/setup-emsdk@v16
+        with:
+          version: ${{ env.EMSDK_VERSION }}
 
       - uses: actions/checkout@v6
         with:
@@ -1136,6 +1206,7 @@ jobs:
       - ci-valgrind
       - ci-msan
       - ci-msvc
+      - ci-32bit
       - ci-macos
       - ci-swift
       - ci-scan-build

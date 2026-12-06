@@ -77,7 +77,6 @@ static int processComponent(gs1_encoder* const ctx, char* const component, struc
 		case 'N': part->cset = cset_N;    break;
 		case 'Y': part->cset = cset_Y;    break;
 		case 'Z': part->cset = cset_Z;    break;
-		case '_': part->cset = cset_none; break;	// Filler
 		default:  error_v(UNKNOWN_CHARACTER_SET, *p);
 	}
 
@@ -86,8 +85,7 @@ static int processComponent(gs1_encoder* const ctx, char* const component, struc
 
 	p++; len--;
 
-	if ((*p >= '1' && *p <= '9') ||
-	    (part->cset == cset_none && *p == '0')) {		// e.g. X12 or [X12] or "_0"
+	if (*p >= '1' && *p <= '9') {		// e.g. X12 or [X12]
 
 		if (len > 2) {
 			error_v(AI_LENGTH_TOO_LONG, token);
@@ -161,7 +159,7 @@ static bool validAttrAIrefs(const char* val, const char* seps) {
 	}
 }
 
-int parseSyntaxDictionaryEntry(gs1_encoder* const ctx, const char* const line, const struct aiEntry* const sd, struct aiEntry** const entry, const uint16_t cap) {
+static int parseSyntaxDictionaryEntry(gs1_encoder* const ctx, const char* const line, const struct aiEntry* const sd, struct aiEntry** const entry, const uint16_t cap) {
 
 	const struct aiEntry *lastEntry;
 	char *token;
@@ -169,7 +167,7 @@ int parseSyntaxDictionaryEntry(gs1_encoder* const ctx, const char* const line, c
 	char *p;
 	size_t len, vlen;
 	char rangeEnd;
-	int numparts, part, linter;
+	int numparts, part;
 	char buf[MAX_AI_ATTR_LEN + 2] = { 0 };
 	char linebuf[MAX_SD_ENTRY_LEN + 1] = { 0 };
 
@@ -246,7 +244,7 @@ int parseSyntaxDictionaryEntry(gs1_encoder* const ctx, const char* const line, c
 		error(TRUNCATED_AFTER_AI);
 
 	/*
-	 *  There may be multiple whilespace-separated, tokenised flags. If the
+	 *  There may be multiple whitespace-separated, tokenised flags. If the
 	 *  token has exclusively flag characters then process as such.
 	 *
 	 */
@@ -286,9 +284,10 @@ int parseSyntaxDictionaryEntry(gs1_encoder* const ctx, const char* const line, c
 
 	// Sanity checks over the components to avoid specifications that are ambiguous
 	for (part = 0; part < MAX_PARTS; part++) {
+		static const struct aiComponent filler = { .cset = cset_none, .opt = MAN };
 		struct aiComponent* const c = &(*entry)->parts[part];
-		if (part >= numparts) {		// Fillers for parts
-			processComponent(ctx, "_0", c);
+		if (part >= numparts) {
+			*c = filler;
 			continue;
 		}
 		if (part < numparts-1 && c->min != c->max)
@@ -399,19 +398,9 @@ int parseSyntaxDictionaryEntry(gs1_encoder* const ctx, const char* const line, c
 		if ((uint16_t)(*entry - sd) >= cap - 1)
 			error(SYNTAX_DICTIONARY_CAPACITY_TOO_SMALL);
 
-		memcpy((*entry)->ai, lastEntry->ai, lastEntry->ailen + 1);	// Includes NULL
+		**entry = *lastEntry;
 		(*entry)->ai[len-1]++;
-		(*entry)->ailen = lastEntry->ailen;
-		(*entry)->fnc1 = lastEntry->fnc1;
-		(*entry)->dlDataAttr = lastEntry->dlDataAttr;
-		for (part = 0; part < MAX_PARTS; part++) {
-			(*entry)->parts[part].cset = lastEntry->parts[part].cset;
-			(*entry)->parts[part].opt  = lastEntry->parts[part].opt;
-			(*entry)->parts[part].min  = lastEntry->parts[part].min;
-			(*entry)->parts[part].max  = lastEntry->parts[part].max;
-			for (linter = 0; linter < MAX_LINTERS; linter++)
-				(*entry)->parts[part].linters[linter] = lastEntry->parts[part].linters[linter];
-		}
+		(*entry)->title = NULL;			// Not owned until duplicated
 		(*entry)->attrs = gs1_strdup_alloc(lastEntry->attrs);
 		if (!(*entry)->attrs)
 			error(FAILED_TO_ALLOCATE_MEMORY_FOR_ATTRS);
@@ -439,6 +428,7 @@ fail:
 
 }
 
+// cppcheck-suppress staticFunction ; used by the syn fuzzer
 struct aiEntry* gs1_loadSyntaxDictionaryFromFile(gs1_encoder* const ctx, FILE* const fp) {
 
 	const uint16_t cap = AI_TABLE_CAPACITY;
@@ -710,6 +700,12 @@ struct test_parse_sd_entry_s tests_parse_sd_entry[] = {
 		AI_ENTRY_TERMINATOR
 	} },
 	{ E(UNKNOWN_CHARACTER_SET), "90  Q5", {						/* Unknown character set */
+		AI_ENTRY_TERMINATOR
+	} },
+	{ E(UNKNOWN_CHARACTER_SET), "90  X5 [_5]", {					/* Filler is not a character set */
+		AI_ENTRY_TERMINATOR
+	} },
+	{ E(UNKNOWN_CHARACTER_SET), "90  [_0]", {					/* Filler is not a character set */
 		AI_ENTRY_TERMINATOR
 	} },
 

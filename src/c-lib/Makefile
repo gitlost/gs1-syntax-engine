@@ -61,9 +61,7 @@ WASM_OUT_FILES = $(WASM_JS) $(WASM_WASM)
 WASM_DIST_FILES = $(WASM_JS_DIST) $(WASM_WASM_DIST)
 
 ifeq ($(MAKECMDGOALS),wasm)
-DO_WASM = 1
 ifeq ($(JSONLY),yes)
-DO_WASM = 0
 WASM_OUT_FILES = $(WASM_JS)
 WASM_DIST_FILES = $(WASM_JS_DIST)
 endif
@@ -72,14 +70,14 @@ CFLAGS_G =
 CFLAGS_O = -O3
 CFLAGS_V =
 BUILD_DIR = build-wasm
-LDFLAGS_WASM = -s WASM=$(DO_WASM) -s MODULARIZE=1 -s EXPORT_NAME=createGS1encoderModule -s EXPORT_ES6=1 -s EXPORTED_RUNTIME_METHODS='["cwrap","getValue","setValue","UTF8ToString","stringToUTF8","lengthBytesUTF8","FS"]' -s EXPORTED_FUNCTIONS='["_malloc","_free"]' -s ALLOW_MEMORY_GROWTH=1 -lnodefs.js
+LDFLAGS_WASM = -s MODULARIZE=1 -s EXPORT_NAME=createGS1encoderModule -s EXPORT_ES6=1 -s EXPORTED_RUNTIME_METHODS='["cwrap","getValue","setValue","UTF8ToString","stringToUTF8","lengthBytesUTF8","FS","NODEFS"]' -s EXPORTED_FUNCTIONS='["_malloc","_free"]' -s ALLOW_MEMORY_GROWTH=1 -lnodefs.js
 else
 CFLAGS_G = -g
 CFLAGS_O = -O2
 CFLAGS_V = -fvisibility=hidden
 endif
 
-ifneq ($(filter fuzzer fuzzer-% fuzzer-corpus-seeds,$(MAKECMDGOALS)),)
+ifneq ($(filter fuzz fuzzer fuzzer-% fuzzer-corpus-seeds,$(MAKECMDGOALS)),)
 BUILD_DIR = build-fuzzer
 SANITIZE = yes
 FUZZER_SAN_OPT = ,fuzzer
@@ -93,13 +91,17 @@ CC=clang
 CXX=clang++
 SAN_LDFLAGS = -fuse-ld=lld
 
+# -fsanitize=integer also reports well-defined unsigned wraparound and implicit
+# truncation, which are bugs wherever a value is accumulated.
+# -fno-sanitize-recover: Abort on the first sanitizer report, so that tests fail
+SAN_INTEGER = -fsanitize=integer -fno-sanitize-recover=all
 ifeq ($(ARCH_OS), darwin)
 # Leak detection is not supported on MacOS builds of LLVM
-SAN_CFLAGS = -fsanitize=address,undefined$(FUZZER_SAN_OPT) -fno-omit-frame-pointer -fno-optimize-sibling-calls -O1
+SAN_CFLAGS = -fsanitize=address,undefined$(FUZZER_SAN_OPT) $(SAN_INTEGER) -fno-omit-frame-pointer -fno-optimize-sibling-calls -O1
 SAN_ENV = DEBUGINFOD_URLS= ASAN_OPTIONS="symbolize=1" LSAN_OPTIONS="fast_unwind_on_malloc=0:malloc_context_size=50" MallocNanoZone=0 ASAN_SYMBOLIZER_PATH="$(shell which llvm-symbolizer)"
 FUZZER_LDLIBS = -L$(shell $(CC) --print-resource-dir)/../../c++ -lc++
 else
-SAN_CFLAGS = -fsanitize=address,leak,undefined$(FUZZER_SAN_OPT) -fno-omit-frame-pointer -fno-optimize-sibling-calls -O1
+SAN_CFLAGS = -fsanitize=address,leak,undefined$(FUZZER_SAN_OPT) $(SAN_INTEGER) -fno-omit-frame-pointer -fno-optimize-sibling-calls -O1
 SAN_ENV = DEBUGINFOD_URLS= ASAN_OPTIONS="symbolize=1 detect_leaks=1" LSAN_OPTIONS="fast_unwind_on_malloc=0:malloc_context_size=50" ASAN_SYMBOLIZER_PATH="$(shell which llvm-symbolizer)"
 endif
 
@@ -350,8 +352,26 @@ $(LINTER_TEST_BIN): $(SYNTAX_OBJS) $(LINTER_TEST_OBJ)
 #
 #  WASM JS
 #
+ifeq ($(JSONLY),yes)
+# Link for wasm, then translate the wasm to JavaScript with binaryen's wasm2js, since emcc's WASM=0 is deprecated (emscripten-core/emscripten#27608)
+WASM2JS_DIR = $(BUILD_DIR)/wasm2js
+WASM2JS_GLUE = $(WASM2JS_DIR)/gs1encoder-wasm.mjs
+BINARYEN_BIN = $(shell em-config BINARYEN_ROOT)/bin
+# Full path, since emsdk's PATH can contain a node directory that make would try to execute
+NODE = $(shell command -v node)
+
+$(WASM2JS_GLUE): $(OBJS) wasm2js-pre.js
+	@mkdir -p $(WASM2JS_DIR)
+	$(CC) $(CFLAGS) $(LDFLAGS_WASM) --pre-js wasm2js-pre.js $(LDLIBS) $(OBJS) -o $@
+
+$(WASM_JS): $(WASM2JS_GLUE) wasm2js-assemble.mjs
+	$(BINARYEN_BIN)/wasm2js --emscripten -O --all-features $(WASM2JS_GLUE:.mjs=.wasm) -o $(WASM2JS_DIR)/wasm2js.js
+	$(BINARYEN_BIN)/wasm-dis $(WASM2JS_GLUE:.mjs=.wasm) -o $(WASM2JS_DIR)/gs1encoder-wasm.wat
+	$(NODE) wasm2js-assemble.mjs $(WASM2JS_DIR)/gs1encoder-wasm.wat $(WASM2JS_DIR)/wasm2js.js $(WASM2JS_GLUE) $(shell em-config EMSCRIPTEN_ROOT)/tools/js_optimizer.py $@
+else
 $(WASM_JS): $(OBJS)
 	$(CC) $(CFLAGS) $(LDFLAGS_WASM) $(LDLIBS) $^ -o $@
+endif
 
 
 #
@@ -437,10 +457,10 @@ test-cpp: $(CPP_TEST_BIN)
 CXX ?= g++
 CXXFLAGS_CPP_TEST = -std=c++17 -g -O2 -Wall -Wextra -pedantic -Werror -I. $(SAN_CFLAGS)
 
-$(CPP_TEST_BIN): $(CPP_TEST_SRC) gs1encoders.h gs1encoders.hpp acutest.h | libshared
+$(CPP_TEST_BIN): $(LIB_SHARED) $(CPP_TEST_SRC) gs1encoders.h gs1encoders.hpp acutest.h
 	$(CXX) $(CXXFLAGS_CPP_TEST) $(CPP_TEST_SRC) -o $@ -L$(BUILD_DIR) -l$(NAME)
 
-$(APP_CPP_BIN): $(APP_CPP_SRC) gs1encoders.h gs1encoders.hpp | libshared
+$(APP_CPP_BIN): $(LIB_SHARED) $(APP_CPP_SRC) gs1encoders.h gs1encoders.hpp
 	$(CXX) $(CXXFLAGS_CPP_TEST) $(APP_CPP_SRC) -o $@ -L$(BUILD_DIR) -l$(NAME)
 
 $(APP_CPP_STATIC): $(OBJS) $(APP_CPP_SRC) gs1encoders.h gs1encoders.hpp
@@ -492,6 +512,9 @@ coverage:
 	@echo
 	@echo "Coverage report: build-coverage/coverage-report/index.html"
 
+# Run an input file, or each file in a directory, through a fuzzer once, failing on any finding
+FUZZER_RUN_INPUTS = $(SAN_ENV) $(1) -runs=0 "$(2)"
+
 # Generate seeds for a specific fuzzer (internal target)
 .PHONY: fuzzer-corpus-seeds-%
 fuzzer-corpus-seeds-%: $(BUILD_DIR)/$(FUZZER_PREFIX)% | $(FUZZER_CORPUS_PREFIX)%/
@@ -517,6 +540,8 @@ fuzzer-corpus-seeds-%: $(BUILD_DIR)/$(FUZZER_PREFIX)% | $(FUZZER_CORPUS_PREFIX)%
 			} \
 		}' $(FUZZER_SEED_SOURCES) 2>/dev/null && \
 		if [ -n "$$(ls $$temp_dir/seeds-* 2>/dev/null)" ]; then \
+			echo "Running extracted strings through the $* fuzzer" && \
+			{ $(call FUZZER_RUN_INPUTS,$(BUILD_DIR)/$(FUZZER_PREFIX)$*,$$temp_dir) || { echo "Seeds retained in $$temp_dir"; exit 1; }; } && \
 			echo "Merging extracted strings into $$corpus_dir" && \
 			$(SAN_ENV) $(BUILD_DIR)/$(FUZZER_PREFIX)$* -merge=1 "$$corpus_dir" "$$temp_dir" >/dev/null 2>&1; \
 		fi && \
@@ -531,6 +556,8 @@ fuzzer-corpus-seeds-%: $(BUILD_DIR)/$(FUZZER_PREFIX)% | $(FUZZER_CORPUS_PREFIX)%
 fuzzer-corpus-seeds-syn: $(BUILD_DIR)/$(FUZZER_PREFIX)syn | $(FUZZER_CORPUS_PREFIX)syn/
 	@corpus_dir="$(FUZZER_CORPUS_PREFIX)syn" && \
 	if [ -z "$$(ls -A $$corpus_dir 2>/dev/null)" ]; then \
+		echo "Running the Syntax Dictionary through the syn fuzzer" && \
+		$(call FUZZER_RUN_INPUTS,$(BUILD_DIR)/$(FUZZER_PREFIX)syn,gs1-syntax-dictionary.txt) && \
 		echo "Seeding $$corpus_dir with the Syntax Dictionary" && \
 		cp gs1-syntax-dictionary.txt "$$corpus_dir/seed-syntax-dictionary"; \
 	else \
@@ -557,6 +584,24 @@ fuzzer: $(FUZZER_BINS) | $(FUZZER_CORPUSES) fuzzer-corpus-seeds
 		echo '$(SAN_ENV)' $$sym -jobs=`$(NPROC)` -workers=`$(NPROC)` $(FUZZER_CORPUS_PREFIX)$${sym##*-} ; echo ; \
 	done
 	@echo
+
+#
+#  Run each fuzzer for FUZZER_TIME seconds from its seeded corpus, several at
+#  once, failing if any of them reports a problem. -timeout bounds the time
+#  spent on any single input, which -max_total_time does not interrupt.
+#
+#    make fuzz [FUZZER_TIME=20]
+#
+FUZZER_TIME = 20
+
+.PHONY: fuzz
+fuzz: $(FUZZER_BINS) fuzzer-corpus-seeds | $(FUZZER_CORPUSES)
+	@printf '%s\n' $(FUZZER_NAMES) | xargs -n 1 -P `$(NPROC)` sh -c ' \
+		log=$(BUILD_DIR)/fuzz-$$1.log; \
+		echo "Fuzzing $$1 for $(FUZZER_TIME)s"; \
+		$(SAN_ENV) $(BUILD_DIR)/$(FUZZER_PREFIX)$$1 $(FUZZER_CORPUS_PREFIX)$$1 \
+			-max_total_time=$(FUZZER_TIME) -timeout=10 > "$$log" 2>&1 && exit 0; \
+		cat "$$log"; exit 1' _
 
 .PHONY: clean
 clean:
@@ -636,9 +681,12 @@ docs-clib:
 	cp ../../maintenance/docker/c-docs/build/*.svg ../../docs/
 	cp ../../maintenance/docker/c-docs/build/*.png ../../docs/
 
+# Emscripten release for the demo build, matching EMSDK_VERSION in the CI workflow
+EMSDK_VERSION = 7.0.1
+
 .PHONY: docs-demo
 docs-demo:
-	(cd ../.. && docker run --rm -v $$(pwd):/src -u $$(id -u):$$(id -g) emscripten/emsdk  make -C src/c-lib wasm JSONLY=yes)
+	(cd ../.. && docker run --rm -v $$(pwd):/src -u $$(id -u):$$(id -g) emscripten/emsdk:$(EMSDK_VERSION) make -C src/c-lib wasm JSONLY=yes)
 	mkdir -p ../../docs/demo
 	cp ../js-wasm/example.html ../../docs/demo
 	cp ../js-wasm/example.mjs ../../docs/demo

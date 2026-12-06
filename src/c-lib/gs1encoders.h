@@ -58,14 +58,15 @@
 
 
 // Decorator for public API functions that we export
+// The otherwise redundant extern stops cppcheck reporting the API as needing static linkage (staticFunction)
 #ifdef __EMSCRIPTEN__
-#  define GS1_ENCODERS_API EMSCRIPTEN_KEEPALIVE
+#  define GS1_ENCODERS_API extern EMSCRIPTEN_KEEPALIVE
 #elif defined(_WIN32)
-#  define GS1_ENCODERS_API __declspec(dllexport)
+#  define GS1_ENCODERS_API extern __declspec(dllexport)
 #elif defined(__GNUC__) && __GNUC__ >= 4
-#  define GS1_ENCODERS_API __attribute__((visibility ("default")))
+#  define GS1_ENCODERS_API extern __attribute__((visibility ("default")))
 #else
-#  define GS1_ENCODERS_API
+#  define GS1_ENCODERS_API extern
 #endif
 
 
@@ -146,7 +147,7 @@ enum gs1_encoder_validations {
 	gs1_encoder_vREQUISITE_AIS,		///< **Default: Enabled**. Validates that the input satisfies the mandatory associations for each AI.
 	gs1_encoder_vREPEATED_AIS,
 	gs1_encoder_vDIGSIG_SERIAL_KEY,
-	gs1_encoder_vUNKNOWN_AI_NOT_DL_ATTR,	///< **Default: Enabled**. Unknown AIs will not be accepted as GS1 DL URI data attributes.
+	gs1_encoder_vUNKNOWN_AI_NOT_DL_ATTR,	///< **Default: Enabled**. Unknown AIs will not be accepted as GS1 DL URI data attributes. When disabled, URIs may be accepted or generated that do not conform to the GS1 DL URI syntax, which admits only assigned AIs as data attributes.
 	gs1_encoder_vNUMVALIDATIONS,
 };
 
