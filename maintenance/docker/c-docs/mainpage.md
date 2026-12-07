@@ -47,6 +47,36 @@ internal "data buffers":
 The main operations of the library involve reading and updating the state of
 these buffers.
 
+### Embedded Use {#embedded-use}
+
+The C library is suitable for embedded environments:
+
+  * **Embedded environment ready:** Needs no operating system, file system,
+    threads or console. With the Syntax Dictionary loader compiled out it
+    requires only a minimal C library, such as newlib. It is written in ISO C99
+    (requiring an `int` of at least 32 bits) and regularly tested on Cortex-M3,
+    M4 and M7 cores, and as Cortex-M0+ code on a Cortex-M3, including
+    where plain `char` is unsigned and enums are short.
+  * **No heap required:** When the caller provides the context storage,
+    aligned as storage from `malloc()` is, and the embedded AI table is used,
+    the library makes no heap allocations at all. Otherwise, no heap allocation
+    occurs after initialisation, and heap management can be replaced with the
+    user's own functions.
+  * **Bounded stack:** No recursion, variable-length arrays or `alloca`, and no
+    function needs more than 2 KB of stack, so worst-case stack depth can be
+    determined statically.
+  * **ROM-able and re-entrant:** Constant data, including the embedded AI table,
+    can be placed in flash. All state lives in a caller-owned context with no
+    writable global data, so separate contexts can be used concurrently from
+    different threads or tasks.
+  * **Configurable footprint:** Buffers are tunable at compile time, allowing a
+    threefold reduction in context size by trading off the longest accepted
+    input. Either the Syntax Dictionary loader or the embedded AI table can be
+    compiled out to reduce code size.
+
+See [Compile-Time Configuration Macros](#compile-time-configuration-macros) for
+the corresponding build options.
+
 ### Choose your API {#choose-your-api}
 
 This documentation set covers two equivalent surfaces:
@@ -599,7 +629,7 @@ represented by GS characters (ASCII 29). If this is not the case then the
 scanned data should be pre-processed to meet this requirement.
 
 
-### Compile-Time Configuration Macros
+### Compile-Time Configuration Macros {#compile-time-configuration-macros}
 
 The following macros may be defined at compile time to enable or disable
 optional features. When building with the supplied Makefile they are passed
@@ -625,6 +655,20 @@ make lib EXTRA_CFLAGS=-DEXCLUDE_SYNTAX_DICTIONARY_LOADER
    Syntax Dictionary. The AI definitions must be embedded for the library to
    function, i.e. this option is mutually exclusive of
    `EXCLUDE_EMBEDDED_AI_TABLE`.
+
+`GS1_ENCODERS_MAX_DATA=<LENGTH>`
+:  Sets the maximum length of the input data, which defaults to 8191. Input
+   that is longer is rejected as too long. Each unit costs about 3 bytes of
+   context, which is about 37 KB at the default and 12 KB at the minimum. The
+   configured value is reported by gs1_encoder_getMaxDataStrLength().
+
+   | Length       | Use case                                                                  |
+   |--------------|---------------------------------------------------------------------------|
+   | 512          | Minimum. A scanner that reads most forms of 2D content, and GS1 Digital Link URIs with short stems and few data attributes. |
+   | 8191         | Default. Accepts the content of any barcode, the largest being a QR Code of 7089 digits, and any GS1 element string expressed normally. |
+   | 12000        | A server that must accept any conformant GS1 Digital Link URI, however contrived. Percent-encoding can triple the length of AI values, and the longest encoded forms of the data attributes total under 10000 characters, plus the stem. |
+   | 20000        | As above, but also permitting unknown AIs with the ::gs1_encoder_vUNKNOWN_AI_NOT_DL_ATTR validation disabled. A URI with 63 unknown AIs as data attributes, each with 90 percent-encoded characters, is about 17500 characters plus the stem. |
+   | 65535        | Maximum, since the length of each value extracted from the input is held in 16 bits. |
 
 `GS1_ENCODERS_CUSTOM_HEAP_MANAGEMENT_H=<CUSTOM_HEADER.h>`
 :  Points to a file that declares alternative heap management routines via

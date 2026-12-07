@@ -19,6 +19,8 @@
 
 .DEFAULT_GOAL := default
 
+comma := ,
+
 VERSION := $(shell egrep -m1 -o '^[[:digit:]]+\.[[:digit:]]+\.[[:digit:]]+' ../../CHANGES)
 
 MAJOR = $(word 1,$(subst ., ,$(VERSION)))
@@ -28,7 +30,14 @@ PATCH = $(word 3,$(subst ., ,$(VERSION)))
 NAME = gs1encoders
 
 BUILD_DIR = build
-ALL_BUILD_DIRS = build build-test build-fuzzer build-msan build-coverage build-wasm
+ALL_BUILD_DIRS = build build-test build-fuzzer build-msan build-coverage build-wasm build-cortex-m
+
+
+# Cross-build the unit tests for a Cortex-M core; set before ARCH is derived from CC
+ifneq ($(filter test-cortex-m,$(MAKECMDGOALS)),)
+CC = arm-none-eabi-gcc
+AR = arm-none-eabi-ar
+endif
 
 
 ARCH := $(shell $(CC) -dumpmachine)
@@ -42,6 +51,12 @@ else
 ARCH_OS := linux
 endif
 
+# Bare-metal targets have no shared library, and position-independent code
+# would move the AI table from flash to RAM-initialised .data.rel.ro
+ifeq (, $(findstring -none-, $(ARCH)))
+CFLAGS_PIC = -fPIC
+endif
+
 
 ifeq ($(DEBUG),yes)
 DEBUG_CFLAGS = -DPRNT
@@ -50,6 +65,22 @@ endif
 ifneq ($(filter test,$(MAKECMDGOALS)),)
 BUILD_DIR = build-test
 UNIT_TEST_CFLAGS = -DUNIT_TESTS -DGS1_ENCODERS_CUSTOM_HEAP_MANAGEMENT_H=test-heap.h -DGS1_LINTER_CUSTOM_GCP_LOOKUP_H=test-gcp-lookup.h
+endif
+
+# Unit tests on a Cortex-M core under QEMU, e.g. CORTEX_M_CPU="-mcpu=cortex-m7" CORTEX_M_MACHINE=mps2-an500
+ifneq ($(filter test-cortex-m,$(MAKECMDGOALS)),)
+BUILD_DIR = build-cortex-m
+CORTEX_M_CPU ?= -mcpu=cortex-m3
+CORTEX_M_MACHINE ?= mps2-an385
+# Acutest has no bare-metal branch: it uses errno without including errno.h and leaves hosted helpers unused
+UNIT_TEST_CFLAGS = -DUNIT_TESTS -DGS1_ENCODERS_CUSTOM_HEAP_MANAGEMENT_H=test-heap.h -DGS1_LINTER_CUSTOM_GCP_LOOKUP_H=test-gcp-lookup.h \
+	$(CORTEX_M_CPU) -mthumb --specs=rdimon.specs -include errno.h -Wno-unused-parameter -Wno-unused-function \
+	$(if $(GS1_TEST_SYNDICT),-DCORTEX_M_SYNDICT_ENV='"GS1_TEST_SYNDICT=$(GS1_TEST_SYNDICT)"')
+TEST_LDFLAGS = -Wl,--section-start=.vectors=0 -Wl,--wrap=main $(BUILD_DIR)/$(CORTEX_M_SRC:.c=.o)
+# Bounds a hung run, since each takes seconds; a fault is reported and fails the run
+CORTEX_M_TIMEOUT ?= 300
+TEST_RUN = timeout $(CORTEX_M_TIMEOUT) qemu-system-arm -M $(CORTEX_M_MACHINE) -nographic -monitor none -serial none \
+	-semihosting-config enable=on,target=native,arg=test$(if $(TEST),$(comma)arg=$(TEST)) -kernel
 endif
 
 WASM_DIR = ../js-wasm
@@ -117,7 +148,8 @@ ifeq ($(MSAN),yes)
 CC=clang
 BUILD_DIR = build-msan
 SAN_LDFLAGS = -fuse-ld=lld
-SAN_CFLAGS = -fsanitize=memory -fsanitize-memory-track-origins=2 -fno-omit-frame-pointer -fno-optimize-sibling-calls -O1
+# Fortified calls such as __memcpy_chk are uninstrumented, so MSan would miss the bytes they initialise
+SAN_CFLAGS = -fsanitize=memory -fsanitize-memory-track-origins=2 -fno-omit-frame-pointer -fno-optimize-sibling-calls -O1 -U_FORTIFY_SOURCE
 SAN_ENV = MSAN_SYMBOLIZER_PATH="$(shell which llvm-symbolizer)"
 endif
 
@@ -136,6 +168,13 @@ endif
 
 ifeq ($(SLOW_TESTS),yes)
 SLOW_TESTS_CFLAGS=-DSLOW_TESTS
+endif
+
+
+# Ratchet on each library function's stack frame. Not applied where the
+# embedded unit tests or instrumentation inflate frames.
+ifeq ($(UNIT_TEST_CFLAGS)$(SAN_CFLAGS)$(COV_CFLAGS),)
+STACK_CFLAGS = -Wframe-larger-than=2048
 endif
 
 
@@ -182,7 +221,7 @@ endif
 #
 EXTRA_CFLAGS =
 
-CFLAGS = -std=c99 $(CFLAGS_G) $(CFLAGS_O) $(CFLAGS_FORTIFY) $(CFLAGS_V) -Wall -Wextra -Wconversion -Wformat=2 -Wshadow -Wdeclaration-after-statement -pedantic -Wundef -Wnull-dereference -Wstrict-prototypes -Werror -fstack-protector-strong -MMD -fPIC -DGS1_LINTER_ERR_STR_EN $(SAN_CFLAGS) $(COV_CFLAGS) $(ANALYZER_CFLAGS) $(UNIT_TEST_CFLAGS) $(DEBUG_CFLAGS) $(SLOW_TESTS_CFLAGS) $(EXTRA_CFLAGS)
+CFLAGS = -std=c99 $(CFLAGS_G) $(CFLAGS_O) $(CFLAGS_FORTIFY) $(CFLAGS_V) -Wall -Wextra -Wconversion -Wformat=2 -Wshadow -Wdeclaration-after-statement -pedantic -Wundef -Wnull-dereference -Wstrict-prototypes -Wvla -Walloca $(STACK_CFLAGS) -Werror -fstack-protector-strong -MMD $(CFLAGS_PIC) -DGS1_LINTER_ERR_STR_EN $(SAN_CFLAGS) $(COV_CFLAGS) $(ANALYZER_CFLAGS) $(UNIT_TEST_CFLAGS) $(DEBUG_CFLAGS) $(SLOW_TESTS_CFLAGS) $(EXTRA_CFLAGS)
 
 TEST_BIN = $(BUILD_DIR)/$(NAME)-test.$(BIN_SUFFIX)
 
@@ -226,6 +265,9 @@ TEST_OBJ = $(BUILD_DIR)/$(TEST_SRC:.c=.o)
 CPP_TEST_SRC = gs1encoders-cpp-test.cpp
 CPP_TEST_BIN = $(BUILD_DIR)/$(NAME)-cpp-test.$(BIN_SUFFIX)
 
+CORTEX_M_SRC = test-cortex-m.c
+TEST_SUPPORT_SRCS = $(wildcard test-*.c)
+
 LINTER_TEST_SRC = syntax/gs1syntaxdictionary-test.c
 LINTER_TEST_OBJ = $(BUILD_DIR)/$(LINTER_TEST_SRC:.c=.o)
 LINTER_TEST_BIN = $(BUILD_DIR)/gs1syntaxdictionary-test.$(BIN_SUFFIX)
@@ -235,6 +277,10 @@ FUZZER_PREFIX = $(NAME)-fuzzer-
 FUZZER_SRCS = gs1encoders-fuzzer-ais.c gs1encoders-fuzzer-data.c gs1encoders-fuzzer-dl.c gs1encoders-fuzzer-scandata.c gs1encoders-fuzzer-syn.c
 FUZZER_OBJS = $(addprefix $(BUILD_DIR)/, $(FUZZER_SRCS:.c=.o))
 FUZZER_NAMES = $(patsubst gs1encoders-fuzzer-%.c,%,$(FUZZER_SRCS))
+# Longest input the data harnesses accept, MAX_DATA+49, which exceeds libFuzzer's default -max_len of 4096;
+# make fuzz also disables -len_control, which would otherwise ramp up to it too slowly for brief runs.
+# The syn harness takes whole dictionaries, so its limit is left to libFuzzer, which allows the largest seed
+FUZZER_MAX_LEN = $(shell echo $$(( $$(printf '\043include "enc-private.h"\nMAX_DATA\n' | $(CC) $(EXTRA_CFLAGS) -E -P -I. -x c - | tail -n 1) + 49 )))
 FUZZER_BINS = $(addprefix $(BUILD_DIR)/$(FUZZER_PREFIX),$(FUZZER_NAMES))
 
 FUZZER_CORPUS_PREFIX = corpus-
@@ -242,7 +288,7 @@ FUZZER_CORPUSES = $(addsuffix /,$(addprefix $(FUZZER_CORPUS_PREFIX),$(FUZZER_NAM
 FUZZER_SEED_SOURCES = *test*.c dl.c ai.c scandata.c syn.c
 
 ALL_SRCS = $(wildcard *.c) $(wildcard syntax/*.c)
-SRCS = $(filter-out $(EXAMPLE_SRC) $(TEST_SRC) $(LINTER_TEST_SRC) $(FUZZER_SRCS), $(ALL_SRCS))
+SRCS = $(filter-out $(EXAMPLE_SRC) $(TEST_SRC) $(LINTER_TEST_SRC) $(TEST_SUPPORT_SRCS) $(FUZZER_SRCS), $(ALL_SRCS))
 OBJS = $(addprefix $(BUILD_DIR)/, $(SRCS:.c=.o))
 DEPS = $(addprefix $(BUILD_DIR)/, $(ALL_SRCS:.c=.d)) $(FUZZER_OBJS:.o=.d)
 
@@ -324,8 +370,7 @@ $(BUILD_DIR)/$(NAME).pc: $(NAME).pc.in FORCE | $(BUILD_DIR)/
 #  Static library
 #
 $(BUILD_DIR)/lib$(NAME).$(LIB_STATIC_SUFFIX): $(OBJS)
-	$(AR) cr $@ $^
-	ranlib $@
+	$(AR) crs $@ $^
 
 
 #
@@ -338,15 +383,15 @@ $(EXAMPLE_BIN): $(BUILD_DIR)/lib$(NAME).$(LIB_DYN_SUFFIX) $(EXAMPLE_SRC)
 #
 #  Test binary
 #
-$(TEST_BIN): $(OBJS) $(TEST_OBJ)
-	$(CC) $(CFLAGS) $(OBJS) $(TEST_OBJ) -o $(TEST_BIN)
+$(TEST_BIN): $(OBJS) $(TEST_OBJ) $(filter %.o,$(TEST_LDFLAGS))
+	$(CC) $(CFLAGS) $(OBJS) $(TEST_OBJ) $(TEST_LDFLAGS) -o $(TEST_BIN)
 
 
 #
 #  Linter test binary (mirrors gs1-syntax-dictionary upstream)
 #
-$(LINTER_TEST_BIN): $(SYNTAX_OBJS) $(LINTER_TEST_OBJ)
-	$(CC) $(CFLAGS) $(SYNTAX_OBJS) $(LINTER_TEST_OBJ) -o $(LINTER_TEST_BIN)
+$(LINTER_TEST_BIN): $(SYNTAX_OBJS) $(LINTER_TEST_OBJ) $(filter %.o,$(TEST_LDFLAGS))
+	$(CC) $(CFLAGS) $(SYNTAX_OBJS) $(LINTER_TEST_OBJ) $(TEST_LDFLAGS) -o $(LINTER_TEST_BIN)
 
 
 #
@@ -443,9 +488,21 @@ wasm: $(WASM_JS)
 	@cp -f $(WASM_OUT_FILES) $(WASM_DIR)/
 
 .PHONY: test
+# Runs both test binaries as $(1)<binary>$(2); a TEST need only be in one of them, since the other exits 2 for an unrecognised name
+define RUN_TEST_BINS
+	found=; for bin in $(TEST_BIN) $(LINTER_TEST_BIN); do \
+		rc=0; $(1)$$bin$(2) || rc=$$?; \
+		if [ $$rc -eq 0 ]; then found=1; elif [ $$rc -ne 2 ] || [ -z "$(TEST)" ]; then exit $$rc; fi; \
+	done; [ -n "$$found" ]
+endef
+
 test: $(TEST_BIN) $(LINTER_TEST_BIN)
-	$(SAN_ENV) ./$(TEST_BIN) $(TEST)
-	$(SAN_ENV) ./$(LINTER_TEST_BIN) $(TEST)
+	$(call RUN_TEST_BINS,$(SAN_ENV) ./, $(TEST))
+
+# Build the unit tests for a Cortex-M core and run them under QEMU, with semihosting
+.PHONY: test-cortex-m
+test-cortex-m: $(TEST_BIN) $(LINTER_TEST_BIN)
+	$(call RUN_TEST_BINS,$(TEST_RUN) ,)
 
 # Build and run the C++ wrapper test suite against the in-tree shared library.
 .PHONY: test-cpp
@@ -572,7 +629,8 @@ $(addprefix fuzzer-,$(FUZZER_NAMES)): fuzzer-%: $(BUILD_DIR)/$(FUZZER_PREFIX)% f
 	@echo
 	@echo "Start $* fuzzer as follows:"
 	@echo
-	@echo '$(SAN_ENV)' $(BUILD_DIR)/$(FUZZER_PREFIX)$* -jobs=`$(NPROC)` -workers=`$(NPROC)` $(FUZZER_CORPUS_PREFIX)$*
+	@maxlen=-max_len=$(FUZZER_MAX_LEN); [ "$*" != syn ] || maxlen=; \
+	echo '$(SAN_ENV)' $(BUILD_DIR)/$(FUZZER_PREFIX)$* $$maxlen -jobs=`$(NPROC)` -workers=`$(NPROC)` $(FUZZER_CORPUS_PREFIX)$*
 	@echo
 
 .PHONY: fuzzer
@@ -580,8 +638,9 @@ fuzzer: $(FUZZER_BINS) | $(FUZZER_CORPUSES) fuzzer-corpus-seeds
 	@echo
 	@echo "Start fuzzing as follows:"
 	@echo
-	@for sym in $^ ; do \
-		echo '$(SAN_ENV)' $$sym -jobs=`$(NPROC)` -workers=`$(NPROC)` $(FUZZER_CORPUS_PREFIX)$${sym##*-} ; echo ; \
+	@for name in $(FUZZER_NAMES) ; do \
+		maxlen=-max_len=$(FUZZER_MAX_LEN); [ "$$name" != syn ] || maxlen=; \
+		echo '$(SAN_ENV)' $(BUILD_DIR)/$(FUZZER_PREFIX)$$name $$maxlen -jobs=`$(NPROC)` -workers=`$(NPROC)` $(FUZZER_CORPUS_PREFIX)$$name ; echo ; \
 	done
 	@echo
 
@@ -598,9 +657,10 @@ FUZZER_TIME = 20
 fuzz: $(FUZZER_BINS) fuzzer-corpus-seeds | $(FUZZER_CORPUSES)
 	@printf '%s\n' $(FUZZER_NAMES) | xargs -n 1 -P `$(NPROC)` sh -c ' \
 		log=$(BUILD_DIR)/fuzz-$$1.log; \
+		maxlen=-max_len=$(FUZZER_MAX_LEN); [ "$$1" != syn ] || maxlen=; \
 		echo "Fuzzing $$1 for $(FUZZER_TIME)s"; \
 		$(SAN_ENV) $(BUILD_DIR)/$(FUZZER_PREFIX)$$1 $(FUZZER_CORPUS_PREFIX)$$1 \
-			-max_total_time=$(FUZZER_TIME) -timeout=10 > "$$log" 2>&1 && exit 0; \
+			-max_total_time=$(FUZZER_TIME) $$maxlen -len_control=0 -timeout=10 > "$$log" 2>&1 && exit 0; \
 		cat "$$log"; exit 1' _
 
 .PHONY: clean

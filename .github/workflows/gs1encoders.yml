@@ -238,6 +238,12 @@ jobs:
           make -C src/c-lib -j "$(nproc)" fuzz
           echo '::endgroup::'
 
+          # A GS1_ENCODERS_MAX_DATA that differs from run to run, within the supported range
+          max_data=$(( 512 + GITHUB_RUN_NUMBER * 2654435761 % (8191 - 512 + 1) ))
+          echo "::group::Fuzzers with GS1_ENCODERS_MAX_DATA=$max_data, varying by run (reproduce with: make fuzz EXTRA_CFLAGS=-DGS1_ENCODERS_MAX_DATA=$max_data)"
+          make -C src/c-lib -j "$(nproc)" fuzz EXTRA_CFLAGS=-DGS1_ENCODERS_MAX_DATA=$max_data
+          echo '::endgroup::'
+
   #
   #  32-bit build, where long and size_t are 32 bits wide, so that
   #  arithmetic that only overflows on such platforms is exercised under
@@ -288,6 +294,181 @@ jobs:
           make -C src/c-lib -j "$(nproc)" fuzz EXTRA_CFLAGS=-m32
           echo '::endgroup::'
 
+  #
+  #  Native Linux arm64, where plain char is unsigned, as on bare-metal
+  #  Cortex-M. There is no rolling "latest" label for arm64 runners
+  #
+  ci-arm64:
+
+    runs-on: ubuntu-24.04-arm
+
+    steps:
+
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+
+      - name: arm64 CI
+        run: |
+
+          # The arm64 runner image lacks clang; also for llvm-symbolizer and
+          # the sanitizer and fuzzer runtimes
+          sudo apt-get update
+          sudo apt-get -y --no-install-recommends install \
+            clang llvm libclang-rt-dev lld
+
+          echo '::group::C tests with external Syntax Dictionary (gcc, arm64)'
+          GS1_TEST_SYNDICT=$(pwd)/src/c-lib/gs1-syntax-dictionary.txt \
+            make -C src/c-lib -j "$(nproc)" test \
+              CC=gcc SLOW_TESTS=yes
+          echo '::endgroup::'
+
+          echo '::group::C tests with embedded AI table (gcc, arm64)'
+          make -C src/c-lib -j "$(nproc)" test \
+            CC=gcc SLOW_TESTS=yes
+          echo '::endgroup::'
+
+          echo '::group::C tests with external Syntax Dictionary (clang+ASAN+LSAN+UBSAN, arm64)'
+          GS1_TEST_SYNDICT=$(pwd)/src/c-lib/gs1-syntax-dictionary.txt \
+            make -C src/c-lib -j "$(nproc)" test \
+              SANITIZE=yes SLOW_TESTS=yes
+          echo '::endgroup::'
+
+          echo '::group::C tests with embedded AI table (clang+ASAN+LSAN+UBSAN, arm64)'
+          make -C src/c-lib -j "$(nproc)" test \
+            SANITIZE=yes SLOW_TESTS=yes
+          echo '::endgroup::'
+
+          echo '::group::C++ wrapper tests (clang+ASAN+LSAN+UBSAN, arm64)'
+          make -C src/c-lib -j "$(nproc)" test-cpp \
+            SANITIZE=yes
+          echo '::endgroup::'
+
+          echo '::group::Fuzzers (clang+ASAN+LSAN+UBSAN+libFuzzer, arm64)'
+          make -C src/c-lib -j "$(nproc)" fuzz
+          echo '::endgroup::'
+
+  #
+  #  -O3 with link-time optimisation, where inlining across translation units
+  #  exposes undefined behaviour that the -O1/-O2 builds do not, both under
+  #  UBSan and uninstrumented, since instrumentation inhibits some optimisation
+  #
+  ci-lto:
+
+    runs-on: ubuntu-latest
+
+    steps:
+
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+
+      - name: LTO CI
+        run: |
+
+          # For llvm-symbolizer and the LLVM linker plugin
+          sudo apt-get update
+          sudo apt-get -y --no-install-recommends install llvm
+
+          # The uninstrumented configurations build as for release, without assert()
+          for cfg in \
+            'gcc|-O3 -flto=auto -DNDEBUG' \
+            'gcc|-O3 -flto=auto -fsanitize=undefined -fno-sanitize-recover=all' \
+            'clang|-O3 -flto -DNDEBUG' \
+            'clang|-O3 -flto -fsanitize=undefined,integer -fno-sanitize-recover=all'
+          do
+            cc=${cfg%%|*}
+            flags=${cfg#*|}
+
+            make -C src/c-lib clean
+
+            echo "::group::Library ($cc $flags)"
+            make -C src/c-lib -j "$(nproc)" lib CC="$cc" EXTRA_CFLAGS="$flags"
+            echo '::endgroup::'
+
+            echo "::group::C tests with external Syntax Dictionary ($cc $flags)"
+            GS1_TEST_SYNDICT=$(pwd)/src/c-lib/gs1-syntax-dictionary.txt \
+              make -C src/c-lib -j "$(nproc)" test \
+                CC="$cc" EXTRA_CFLAGS="$flags" SLOW_TESTS=yes
+            echo '::endgroup::'
+
+            echo "::group::C tests with embedded AI table ($cc $flags)"
+            make -C src/c-lib -j "$(nproc)" test \
+              CC="$cc" EXTRA_CFLAGS="$flags" SLOW_TESTS=yes
+            echo '::endgroup::'
+          done
+
+  ci-cortex-m:
+
+    runs-on: ubuntu-latest
+    timeout-minutes: 20  # A hung QEMU run is also bounded by CORTEX_M_TIMEOUT
+
+    steps:
+
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+
+      - name: Cortex-M CI
+        run: |
+
+          sudo apt-get update
+          sudo apt-get -y --no-install-recommends install gcc-arm-none-eabi libnewlib-arm-none-eabi qemu-system-arm
+
+          # The library under the full warning set and stack frame limit, for each class of core
+          for cpu in \
+            '-mcpu=cortex-m0plus' \
+            '-mcpu=cortex-m4 -mfloat-abi=hard -mfpu=fpv4-sp-d16' \
+            '-mcpu=cortex-m7 -mfloat-abi=hard -mfpu=fpv5-d16' \
+            '-mcpu=cortex-m33'
+          do
+            for flags in \
+              '-Os -DNDEBUG -DEXCLUDE_SYNTAX_DICTIONARY_LOADER' \
+              '-O2' \
+              '-O3 -DNDEBUG -DEXCLUDE_EMBEDDED_AI_TABLE'
+            do
+              make -C src/c-lib clean
+              echo "::group::Library ($cpu $flags)"
+              make -C src/c-lib -j "$(nproc)" libstatic \
+                CC=arm-none-eabi-gcc AR=arm-none-eabi-ar EXTRA_CFLAGS="$cpu -mthumb $flags"
+              arm-none-eabi-size -t src/c-lib/build/libgs1encoders.a | tail -1
+              echo '::endgroup::'
+            done
+          done
+
+          # The unit tests on QEMU's MPS2 boards; ARMv6-M code also runs on the Cortex-M3, which unlike an M0+ tolerates unaligned accesses
+          for cfg in \
+            'mps2-an385|-mcpu=cortex-m0plus|-Os -DNDEBUG' \
+            'mps2-an385|-mcpu=cortex-m3|' \
+            'mps2-an386|-mcpu=cortex-m4 -mfloat-abi=hard -mfpu=fpv4-sp-d16|-O3 -DNDEBUG' \
+            'mps2-an500|-mcpu=cortex-m7 -mfloat-abi=hard -mfpu=fpv5-d16|'
+          do
+            IFS='|' read -r machine cpu flags <<< "$cfg"
+
+            make -C src/c-lib clean
+
+            echo "::group::C tests with external Syntax Dictionary ($machine $cpu $flags)"
+            make -C src/c-lib -j "$(nproc)" test-cortex-m \
+              CORTEX_M_MACHINE="$machine" CORTEX_M_CPU="$cpu" EXTRA_CFLAGS="$flags" SLOW_TESTS=yes \
+              GS1_TEST_SYNDICT="$(pwd)/src/c-lib/gs1-syntax-dictionary.txt"
+            echo '::endgroup::'
+
+            make -C src/c-lib clean
+
+            echo "::group::C tests with embedded AI table ($machine $cpu $flags)"
+            make -C src/c-lib -j "$(nproc)" test-cortex-m \
+              CORTEX_M_MACHINE="$machine" CORTEX_M_CPU="$cpu" EXTRA_CFLAGS="$flags" SLOW_TESTS=yes
+            echo '::endgroup::'
+          done
+
+          # The unit tests with a small GS1_ENCODERS_MAX_DATA, as an embedded integrator might build
+          make -C src/c-lib clean
+          echo '::group::C tests with GS1_ENCODERS_MAX_DATA=512 and embedded AI table (mps2-an385 -mcpu=cortex-m0plus -Os -DNDEBUG)'
+          make -C src/c-lib -j "$(nproc)" test-cortex-m \
+            CORTEX_M_MACHINE=mps2-an385 CORTEX_M_CPU=-mcpu=cortex-m0plus \
+            EXTRA_CFLAGS='-Os -DNDEBUG -DGS1_ENCODERS_MAX_DATA=512' SLOW_TESTS=yes
+          echo '::endgroup::'
+
   ci-build-options:
 
     runs-on: ubuntu-latest
@@ -301,15 +482,15 @@ jobs:
       - name: Compile-time configuration macros
         run: |
 
-          echo '::group::C tests with the Syntax Dictionary loader excluded'
+          echo '::group::C tests with the Syntax Dictionary loader excluded (clang+ASAN+LSAN+UBSAN)'
           make -C src/c-lib -j "$(nproc)" test \
-            EXTRA_CFLAGS=-DEXCLUDE_SYNTAX_DICTIONARY_LOADER
+            CC=clang SANITIZE=yes EXTRA_CFLAGS=-DEXCLUDE_SYNTAX_DICTIONARY_LOADER
           echo '::endgroup::'
 
-          echo '::group::C tests with the embedded AI table excluded'
+          echo '::group::C tests with the embedded AI table excluded (clang+ASAN+LSAN+UBSAN)'
           GS1_TEST_SYNDICT=$(pwd)/src/c-lib/gs1-syntax-dictionary.txt \
             make -C src/c-lib -j "$(nproc)" test \
-              EXTRA_CFLAGS=-DEXCLUDE_EMBEDDED_AI_TABLE
+              CC=clang SANITIZE=yes EXTRA_CFLAGS=-DEXCLUDE_EMBEDDED_AI_TABLE
           echo '::endgroup::'
 
           echo '::group::Excluding both AI table sources is rejected'
@@ -320,6 +501,39 @@ jobs:
             exit 1
           fi
           grep -q 'mutually exclusive' both-excluded.log
+          echo '::endgroup::'
+
+          # GS1_ENCODERS_MAX_DATA at its supported minimum, at the lowest value for which
+          # the buffer sizing is calculated, which the unit tests may build, and at a value
+          # that differs from run to run, alternately below and above 1024 since the tests
+          # that depend on the size switch below it
+          half=$(( GITHUB_RUN_NUMBER / 2 ))  # So that each branch sees every value
+          hash=$(( half * 2654435761 ))
+          if (( GITHUB_RUN_NUMBER % 2 )); then
+            varying=$(( 95 + hash % (1023 - 95 + 1) ))
+          else
+            varying=$(( 1024 + hash % (8191 - 1024 + 1) ))
+          fi
+          echo "GS1_ENCODERS_MAX_DATA varying by run is $varying (reproduce with: make test EXTRA_CFLAGS=-DGS1_ENCODERS_MAX_DATA=$varying)"
+          for max_data in 512 95 "$varying"; do
+            echo "::group::C tests with GS1_ENCODERS_MAX_DATA=$max_data and external Syntax Dictionary (clang+ASAN+LSAN+UBSAN)"
+            GS1_TEST_SYNDICT=$(pwd)/src/c-lib/gs1-syntax-dictionary.txt \
+              make -C src/c-lib -j "$(nproc)" test \
+                CC=clang SANITIZE=yes SLOW_TESTS=yes EXTRA_CFLAGS=-DGS1_ENCODERS_MAX_DATA=$max_data
+            echo '::endgroup::'
+
+            echo "::group::C tests with GS1_ENCODERS_MAX_DATA=$max_data and embedded AI table (clang+ASAN+LSAN+UBSAN)"
+            make -C src/c-lib -j "$(nproc)" test \
+              CC=clang SANITIZE=yes SLOW_TESTS=yes EXTRA_CFLAGS=-DGS1_ENCODERS_MAX_DATA=$max_data
+            echo '::endgroup::'
+          done
+
+          echo '::group::GS1_ENCODERS_MAX_DATA below the supported minimum is rejected'
+          if make -C src/c-lib lib EXTRA_CFLAGS=-DGS1_ENCODERS_MAX_DATA=511 > max-data-too-small.log 2>&1; then
+            echo 'Build unexpectedly succeeded with GS1_ENCODERS_MAX_DATA below the supported minimum'
+            exit 1
+          fi
+          grep -q 'gs1_encoders_static_assert' max-data-too-small.log
           echo '::endgroup::'
 
   ci-msvc:
@@ -342,36 +556,107 @@ jobs:
             /p:Configuration=release `
             /p:Platform="x64" `
             /warnaserror src\gs1encoders.sln
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           Write-Output '::endgroup::'
 
           Write-Output '::group::C tests with external Syntax Dictionary (MSVC)'
           $env:GS1_TEST_SYNDICT = "$pwd\src\c-lib\gs1-syntax-dictionary.txt"
           src\c-lib\build\test\x64\Release\gs1encoders-test.exe
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           Write-Output '::endgroup::'
 
           Write-Output '::group::C++ wrapper tests with external Syntax Dictionary (MSVC)'
           src\c-lib\build\test-cpp\x64\Release\gs1encoders-cpp-test.exe
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           Write-Output '::endgroup::'
 
           Write-Output '::group::C tests with embedded AI table (MSVC)'
           $env:GS1_TEST_SYNDICT = ""
           src\c-lib\build\test\x64\Release\gs1encoders-test.exe
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           Write-Output '::endgroup::'
 
           Write-Output '::group::C++ wrapper tests with embedded AI table (MSVC)'
           src\c-lib\build\test-cpp\x64\Release\gs1encoders-cpp-test.exe
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           Write-Output '::endgroup::'
 
           Write-Output '::group::App version checks (MSVC)'
           src\c-lib\build\console-app-cpp\x64\Release\gs1encoders-cpp-app.exe `
             --version
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           src\dotnet-app\bin\Release\net8.0-windows\gs1encoders-dotnet-app.exe `
             --version
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           Write-Output '::endgroup::'
 
           Write-Output '::group::.NET wrapper tests (MSVC)'
           dotnet test src\dotnet-test\gs1encoders-dotnet-test.csproj `
             --no-build --configuration release
+          Write-Output '::endgroup::'
+
+  #
+  #  MSVC configurations other than Release|x64: Debug enables assert() and
+  #  the debug CRT's checks; Win32 has a 32-bit size_t
+  #
+  ci-msvc-configs:
+
+    runs-on: windows-latest
+
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - configuration: Debug
+            platform: x64
+          - configuration: Debug
+            platform: Win32
+          - configuration: Release
+            platform: Win32
+
+    env:
+      CONFIGURATION: ${{ matrix.configuration }}
+      PLATFORM: ${{ matrix.platform }}
+
+    steps:
+
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+
+      - name: Add msbuild to PATH
+        uses: microsoft/setup-msbuild@v3
+
+      - name: MSVC CI
+        run: |
+          Write-Output "::group::MSBuild C library and tests ($env:CONFIGURATION|$env:PLATFORM)"
+          foreach ($proj in 'gs1encoders', 'gs1encoders-test', 'gs1encoders-cpp-test') {
+            msbuild /t:Build `
+              /p:Configuration=$env:CONFIGURATION `
+              /p:Platform=$env:PLATFORM `
+              /warnaserror src\c-lib\$proj.vcxproj
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
+          Write-Output '::endgroup::'
+
+          $test = "src\c-lib\build\test\$env:PLATFORM\$env:CONFIGURATION\gs1encoders-test.exe"
+          $testcpp = "src\c-lib\build\test-cpp\$env:PLATFORM\$env:CONFIGURATION\gs1encoders-cpp-test.exe"
+
+          Write-Output "::group::C tests with external Syntax Dictionary (MSVC $env:CONFIGURATION|$env:PLATFORM)"
+          $env:GS1_TEST_SYNDICT = "$pwd\src\c-lib\gs1-syntax-dictionary.txt"
+          & $test
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          Write-Output '::endgroup::'
+
+          Write-Output "::group::C tests with embedded AI table (MSVC $env:CONFIGURATION|$env:PLATFORM)"
+          $env:GS1_TEST_SYNDICT = ""
+          & $test
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          Write-Output '::endgroup::'
+
+          Write-Output "::group::C++ wrapper tests (MSVC $env:CONFIGURATION|$env:PLATFORM)"
+          & $testcpp
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           Write-Output '::endgroup::'
 
   ci-macos:
@@ -512,15 +797,15 @@ jobs:
         run: |
           sudo apt-get -y --no-install-recommends \
             install iwyu
-          find . -name '*.c' -not -path './syntax/*' \
-            -exec bash -c \
-            'iwyu -Xiwyu --error \
+          # xargs fails if any file has findings; the bare-metal startup is checked for its own target
+          find . -name '*.c' -not -path './syntax/*' -not -name test-cortex-m.c -print0 |
+            xargs -0 -n 1 iwyu -Xiwyu --error \
               -DPRNT \
               -DSYMBOLOGY=gs1_encoder_sNONE \
               -DUNIT_TESTS \
               -DGS1_ENCODERS_CUSTOM_HEAP_MANAGEMENT_H=test-heap.h \
-              -DGS1_LINTER_ERR_STR_EN "$1"; \
-              [[ $? = 0 ]] || false' _ {} \;
+              -DGS1_LINTER_ERR_STR_EN
+          iwyu -Xiwyu --error --target=arm-none-eabi -mcpu=cortex-m3 -mthumb test-cortex-m.c
 
       - name: cppcheck
         working-directory: src/c-lib
@@ -549,7 +834,6 @@ jobs:
             -U CLOCK_MONOTONIC \
             -U RUNNING_ON_VALGRIND \
             -U TEST_FINI \
-            -U TEST_INIT \
             -D'DIAG_PUSH=' \
             -D'DIAG_POP=' \
             -D'DIAG_DISABLE_DEPRECATED_DECLARATIONS=' \
@@ -563,6 +847,33 @@ jobs:
             --suppress=missingIncludeSystem \
             --suppress=preprocessorErrorDirective:ai.h \
             --suppress=unusedFunction:gs1encoders.hpp .
+
+      #
+      #  Each context holds all mutable state, so the library is thread-safe
+      #  per context only while every global object is read-only
+      #
+      - name: check for writable global data
+        run: |
+          make -C src/c-lib clean
+          make -C src/c-lib -j "$(nproc)" libstatic
+          rm -rf objs && mkdir objs
+          ( cd objs && ar x ../src/c-lib/build/libgs1encoders.a )
+          writable=$(
+            for o in objs/*.o; do
+              objdump -t "$o" | awk -v o="${o#objs/}" '
+                { for (i = 2; i < NF; i++) if ($i == "O") break }
+                i < NF && $(i+1) !~ /^\.(rodata|data\.rel\.ro)/ {
+                  print o ": " $NF " in " $(i+1)
+                }'
+            done
+          )
+          rm -rf objs
+          if [ -n "$writable" ]; then
+            echo 'Writable global data defeats per-context thread safety:'
+            echo "$writable"
+            exit 1
+          fi
+          echo 'No writable global data'
 
   ci-abi-check:
 
@@ -1206,7 +1517,11 @@ jobs:
       - ci-valgrind
       - ci-msan
       - ci-msvc
+      - ci-msvc-configs
       - ci-32bit
+      - ci-arm64
+      - ci-lto
+      - ci-cortex-m
       - ci-macos
       - ci-swift
       - ci-scan-build

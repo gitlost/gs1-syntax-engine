@@ -21,11 +21,11 @@
 #include <assert.h>
 #include <limits.h>
 #include <stdbool.h>
+#include <stddef.h>
 #include <stdint.h>
-#include <stdlib.h>
+#include <stdlib.h>					// IWYU pragma: keep
 #include <stdio.h>
 #include <string.h>
-#include <ctype.h>
 
 #include "syntax/gs1syntaxdictionary.h"
 #include "gs1encoders.h"
@@ -150,9 +150,8 @@ static __ATTR_PURE int compareAlphaAI(const void* const needle, const void* cons
 
 }
 
-static const struct aiEntry* aiEntryFromAlpha(const gs1_encoder* const ctx, const char* const alpha, const size_t len) {
+static const struct aiEntry* aiEntryFromAlpha(const gs1_encoder* const ctx, const char* const alpha, const size_t len, const char** const ai) {
 
-	const char* ai;
 	const struct aiEntry *entry;
 	struct alpha_len_s alpha_len = { .alpha = alpha, .len = len };
 	const ptrdiff_t index = gs1_binarySearch(&alpha_len, alpha_ai_map, SIZEOF_ARRAY(alpha_ai_map), compareAlphaAI, NULL);
@@ -160,8 +159,8 @@ static const struct aiEntry* aiEntryFromAlpha(const gs1_encoder* const ctx, cons
 	if (index < 0)
 		return NULL;
 
-	ai = alpha_ai_map[index].ai;
-	entry = gs1_lookupAIentry(ctx, ai, strlen(ai));
+	*ai = alpha_ai_map[index].ai;
+	entry = gs1_lookupAIentry(ctx, *ai, strlen(*ai));
 
 	assert(entry);
 
@@ -170,15 +169,18 @@ static const struct aiEntry* aiEntryFromAlpha(const gs1_encoder* const ctx, cons
 }
 
 
+#ifndef EXCLUDE_SYNTAX_DICTIONARY_LOADER
+
 /*
  *  Load the list of valid DL key-qualifier associations from the attrs of the
- *  AI table entries.
+ *  AI table entries. The embedded table's list is precomputed instead, by
+ *  build-embedded-ai-table.pl.
  *
  *  We store the set of all valid key/key-qualifier associations as a sorted
  *  array of space-separated AI sequences which we can efficiently search.
  *
  */
-static bool addDLkeyQualifiers(gs1_encoder* const ctx, char*** const dlKeyQualifiers, size_t* const pos, size_t* const cap, const char* const key, const char* const qualifiers, size_t qualifiers_len) {
+static bool addDLkeyQualifiers(gs1_encoder* const ctx, char*** const dlKeyQualifiers, size_t* const pos, size_t* const cap, const char* const key, const size_t key_len, const char* const qualifiers, size_t qualifiers_len) {
 
 	int i, j, num;
 	size_t req;
@@ -229,9 +231,11 @@ static bool addDLkeyQualifiers(gs1_encoder* const ctx, char*** const dlKeyQualif
 	 *  key-qualifier sequence
 	 *
 	 */
-	*addedQualifiers = gs1_strdup_alloc(key);
+	*addedQualifiers = GS1_ENCODERS_MALLOC(key_len + 1);
 	if (!*addedQualifiers)
 		return false;
+	memcpy(*addedQualifiers, key, key_len);
+	(*addedQualifiers)[key_len] = '\0';
 	(*pos)++;
 
 	tok = (gs1_tok_t) { .len = qualifiers_len };
@@ -269,6 +273,38 @@ static bool addDLkeyQualifiers(gs1_encoder* const ctx, char*** const dlKeyQualif
 
 }
 
+// Add the key-qualifier sequences given by the "dlpkey" attributes of an AI
+static bool addDLkeyQualifiersFromAttrs(gs1_encoder* const ctx, char*** const dlKeyQualifiers, size_t* const pos, size_t* const cap, const char* const key, const size_t key_len, const char* const attrs) {
+
+	gs1_tok_t tok;
+	bool more;
+
+	tok = (gs1_tok_t) { .len = 0 };
+	for (more = gs1_tokenise(attrs, ' ', &tok); more; more = gs1_tokenise(NULL, ' ', &tok)) {
+
+		gs1_tok_t tok2;
+		bool more2;
+
+		if (tok.len == 6 && strncmp(tok.ptr, "dlpkey", 6) == 0) {
+			if (!addDLkeyQualifiers(ctx, dlKeyQualifiers, pos, cap, key, key_len, "", 0))
+				return false;
+			continue;
+		}
+
+		if (tok.len <= 7 || strncmp(tok.ptr, "dlpkey=", 7) != 0)
+			continue;
+
+		tok2 = (gs1_tok_t) { .len = tok.len - 7 };
+		for (more2 = gs1_tokenise(tok.ptr + 7, '|', &tok2); more2; more2 = gs1_tokenise(NULL, '|', &tok2))
+			if (!addDLkeyQualifiers(ctx, dlKeyQualifiers, pos, cap, key, key_len, tok2.ptr, tok2.len))
+				return false;
+
+	}
+
+	return true;
+
+}
+
 static __ATTR_PURE int q_cmp(const void* const a, const void* const b) {
 	return strcmp(*(const char**)a, *(const char**)b);
 }
@@ -285,40 +321,19 @@ bool gs1_populateDLkeyQualifiers(gs1_encoder* const ctx) {
 	}
 
 	/*
-	 *  Parse "dlpkey" attribute
+	 *  Parse the "dlpkey" attributes of each AI of each entry's range
 	 *
 	 */
 	for (i = 0; i < (int)ctx->aiTableEntries; i++) {
 
-		gs1_tok_t tok;
-		bool more;
+		const struct aiEntry* const entry = &ctx->aiTable[i];
+		const size_t last = (size_t)entry->ailen - 1;
+		char key[MAX_AI_LEN];
 
-		tok = (gs1_tok_t) { .len = 0 };
-		for (more = gs1_tokenise(ctx->aiTable[i].attrs, ' ', &tok); more; more = gs1_tokenise(NULL, ' ', &tok)) {
-
-			if (tok.len == 6 && strncmp(tok.ptr, "dlpkey", 6) == 0) {
-
-				if (!addDLkeyQualifiers(ctx, &dlKeyQualifiers,
-							&pos, &cap, ctx->aiTable[i].ai, "", 0))
-					goto fail;
-
-			} else if (tok.len > 7 && strncmp(tok.ptr, "dlpkey=", 7) == 0) {
-
-				gs1_tok_t tok2;
-				bool more2;
-
-				tok2 = (gs1_tok_t) { .len = tok.len - 7 };
-				for (more2 = gs1_tokenise(tok.ptr + 7, '|', &tok2); more2; more2 = gs1_tokenise(NULL, '|', &tok2)) {
-
-					if (!addDLkeyQualifiers(ctx, &dlKeyQualifiers,
-							&pos, &cap, ctx->aiTable[i].ai, tok2.ptr, tok2.len))
-						goto fail;
-
-				}
-
-			}
-
-		}
+		memcpy(key, entry->aiFirst, entry->ailen);
+		for (; key[last] <= entry->aiLastDigit; key[last]++)
+			if (!addDLkeyQualifiersFromAttrs(ctx, &dlKeyQualifiers, &pos, &cap, key, entry->ailen, entry->attrs))
+				goto fail;
 
 	}
 
@@ -326,9 +341,10 @@ bool gs1_populateDLkeyQualifiers(gs1_encoder* const ctx) {
 	 *  Sort the entries so that we can lookup using a binary search
 	 *
 	 */
-	qsort(dlKeyQualifiers, pos, sizeof(dlKeyQualifiers[0]), q_cmp);
+	gs1_insertionSort(dlKeyQualifiers, pos, sizeof(dlKeyQualifiers[0]), q_cmp);
 
-	ctx->dlKeyQualifiers = dlKeyQualifiers;
+	ctx->dlKeyQualifiersOwned = dlKeyQualifiers;
+	ctx->dlKeyQualifiers = (const char *const *)dlKeyQualifiers;	// C has no implicit conversion that adds const at both levels
 	ctx->numDLkeyQualifiers = (int)pos;
 
 	return true;
@@ -348,20 +364,23 @@ fail:
 }
 
 
-void gs1_freeDLkeyQualifiers(gs1_encoder* const ctx) {
+#endif  /* EXCLUDE_SYNTAX_DICTIONARY_LOADER */
 
-	int i;
+
+void gs1_freeDLkeyQualifiers(gs1_encoder* const ctx) {
 
 	assert(ctx);
 
-	if (!ctx->dlKeyQualifiers)
-		return;
+	if (ctx->dlKeyQualifiersOwned) {
+		int i;
+		for (i = 0; i < ctx->numDLkeyQualifiers; i++)
+			GS1_ENCODERS_FREE(ctx->dlKeyQualifiersOwned[i]);
+		GS1_ENCODERS_FREE(ctx->dlKeyQualifiersOwned);
+		ctx->dlKeyQualifiersOwned = NULL;
+	}
 
-	for (i = 0; i < ctx->numDLkeyQualifiers; i++)
-		GS1_ENCODERS_FREE(ctx->dlKeyQualifiers[i]);
-
-	GS1_ENCODERS_FREE(ctx->dlKeyQualifiers);
 	ctx->dlKeyQualifiers = NULL;
+	ctx->numDLkeyQualifiers = 0;
 
 }
 
@@ -379,14 +398,13 @@ static __ATTR_PURE int compareDLKeyQualifier(const void* const key, const void* 
 
 static int getDLpathAIseqEntry(const gs1_encoder* const ctx, const char (*ais)[MAX_AI_LEN+1], const int len) {
 
-	const size_t bufsize = (size_t)len * (MAX_AI_LEN + 1);
 	char aiseq[MAX_AIS * (MAX_AI_LEN + 1)];
 	char *p;
 	int i;
 	ptrdiff_t index;
 
 	assert(len >= 1);
-	assert(bufsize <= sizeof(aiseq));
+	assert((size_t)len * (MAX_AI_LEN + 1) <= sizeof(aiseq));
 
 	p = aiseq;
 
@@ -416,10 +434,16 @@ static inline bool isValidDLpathAIseq(const gs1_encoder* const ctx, const char (
 	return getDLpathAIseqEntry(ctx, ais, len) != -1;
 }
 
-static inline bool isDLpkey(const gs1_encoder* const ctx, const struct aiEntry* const entry) {
-	char seq[1][MAX_AI_LEN+1] = {{0}};
-	memcpy(seq[0], entry->ai, entry->ailen);
-	seq[0][entry->ailen] = '\0';
+// Copy an AI, which needn't be followed by a NUL, into an element of an AI sequence
+static inline void copyAI(char* const dst, const char* const ai, const size_t ailen) {
+	assert(ailen <= MAX_AI_LEN);
+	memcpy(dst, ai, ailen);
+	dst[ailen] = '\0';
+}
+
+static inline bool isDLpkey(const gs1_encoder* const ctx, const char* const ai, const size_t ailen) {
+	char seq[1][MAX_AI_LEN+1];
+	copyAI(seq[0], ai, ailen);
 	return getDLpathAIseqEntry(ctx, (const char (*)[MAX_AI_LEN+1])seq, 1) != -1;
 }
 
@@ -495,24 +519,26 @@ static ptrdiff_t URIescape(char* const out, const size_t maxlen, const char* con
 
 /*
  * Look up an AI entry, resolving a convenience alpha when the feature is
- * enabled.
+ * enabled. Also yields the AI itself, which is that denoted by an alpha.
  *
  */
-static const struct aiEntry* lookupDLaiEntry(const gs1_encoder* const ctx, const char* const ai, const size_t ailen, bool* const fromAlpha) {
+static const struct aiEntry* lookupDLaiEntry(const gs1_encoder* const ctx, const char* const ai, const size_t ailen, const char** const resolvedAI, size_t* const resolvedAIlen) {
 
 	const struct aiEntry *entry = NULL;
 
 	if (ctx->permitConvenienceAlphas &&
 	    ailen >= 3 && ailen <= 5 &&
-	    !isdigit((int)*ai))				// Possible convenience alpha
-		entry = aiEntryFromAlpha(ctx, ai, ailen);
+	    (*ai < '0' || *ai > '9'))			// Possible convenience alpha
+		entry = aiEntryFromAlpha(ctx, ai, ailen, resolvedAI);
 
-	*fromAlpha = entry != NULL;
+	if (entry) {
+		*resolvedAIlen = entry->ailen;
+		return entry;
+	}
 
-	if (!entry)
-		entry = gs1_lookupAIentry(ctx, ai, ailen);
-
-	return entry;
+	*resolvedAI = ai;
+	*resolvedAIlen = ailen;
+	return gs1_lookupAIentry(ctx, ai, ailen);
 
 }
 
@@ -523,14 +549,13 @@ static const struct aiEntry* lookupDLaiEntry(const gs1_encoder* const ctx, const
  * path info and query parameter processing. The undecoded value directly
  * follows the AI and its terminating "/" or "=".
  *
- * Returns false on failure, with an error set except on writeDataStr
- * overflow, where the caller's fail handling provides the generic error.
+ * Returns false on failure, with an error set.
  *
  */
 static bool parseDLAIvaluePair(gs1_encoder* const ctx, const struct aiEntry* const entry,
 		const char* const ai, const size_t ailen,	// AI as written in the URI
 		const size_t rawvallen,				// Undecoded AI value length
-		const bool fromAlpha,				// Emit entry->ai, resolved from a convenience alpha
+		const char* const resolvedAI, const size_t resolvedAIlen,	// AI to emit, resolved from any convenience alpha
 		const uint8_t dlPathOrder,
 		bool* const fnc1req, char* const dataStr, size_t* const dataStr_len) {
 
@@ -546,10 +571,7 @@ static bool parseDLAIvaluePair(gs1_encoder* const ctx, const struct aiEntry* con
 	if (*fnc1req)
 		writeDataStr("^", 1, dataStr_len);			// Write FNC1, if required
 	outai = dataStr + *dataStr_len;					// Save start of AI for AI data
-	if (fromAlpha)
-		writeDataStr(entry->ai, entry->ailen, dataStr_len);	// Resolved from convenience alpha
-	else
-		writeDataStr(ai, ailen, dataStr_len);			// Might be an "unknown AI"
+	writeDataStr(resolvedAI, resolvedAIlen, dataStr_len);		// Might be an "unknown AI"
 	*fnc1req = entry->fnc1;						// Record if required before next AI
 
 	// Now process the AI value
@@ -576,10 +598,10 @@ static bool parseDLAIvaluePair(gs1_encoder* const ctx, const struct aiEntry* con
 	}
 
 	// Legacy handling of AI (01) to pad up to a GTIN-14, when feature enabled
-	if (ctx->permitZeroSuppressedGTINinDLuris && strcmp(entry->ai, "01") == 0 &&
+	if (ctx->permitZeroSuppressedGTINinDLuris && resolvedAIlen == 2 && memcmp(resolvedAI, "01", 2) == 0 &&
 	    (vallen == 13 || vallen == 12 || vallen == 8)) {
 		char *v = dataStr + *dataStr_len;
-		// LCOV_EXCL_START: unreachable while MAX_AIS caps dataStr_len far below MAX_DATA; defence in depth for the unguarded 14-byte write below
+		// LCOV_EXCL_START: unreachable for MAX_DATA >= 33: no URI that long extracts to more than its length, even expanding two GTINs before duplicates are rejected; defence in depth for the unguarded 14-byte write below
 		if (*dataStr_len + 14 > MAX_DATA) {
 			SET_ERR_V(DATA_TOO_LONG, MAX_DATA);
 			goto fail;
@@ -603,7 +625,7 @@ static bool parseDLAIvaluePair(gs1_encoder* const ctx, const struct aiEntry* con
 		goto fail;
 
 	// Update the AI data
-	if (!gs1_appendAIvalue(ctx, aiValue_aival, entry, outai, (uint8_t)ailen, outval, (uint16_t)vallen, dlPathOrder))
+	if (!gs1_appendAIvalue(ctx, aiValue_aival, entry, outai, (uint8_t)resolvedAIlen, outval, (uint16_t)vallen, dlPathOrder))
 		goto fail;
 
 	return true;
@@ -637,6 +659,7 @@ bool gs1_parseDLuri(gs1_encoder* const ctx, char* const dlData, char* const data
 
 	assert(ctx);
 	assert(dlData);
+	assert(strlen(dlData) <= MAX_DATA);	// So the extracted element string fits dataStr
 
 	*dataStr = '\0';
 	ctx->err = gs1_encoder_eNO_ERROR;
@@ -697,8 +720,8 @@ bool gs1_parseDLuri(gs1_encoder* const ctx, char* const dlData, char* const data
 	r = pi + strlen(pi);				// Start from end
 	while (r > pi) {
 		const struct aiEntry* entry;
-		size_t ailen;
-		bool fromAlpha;
+		const char *resolvedAI;
+		size_t ailen, resolvedAIlen;
 
 		// Find previous slash by scanning backwards
 		while (r > pi && *--r != '/') ;
@@ -717,11 +740,11 @@ bool gs1_parseDLuri(gs1_encoder* const ctx, char* const dlData, char* const data
 
 		ailen = (size_t)(r-p-1);
 
-		entry = lookupDLaiEntry(ctx, p+1, ailen, &fromAlpha);
+		entry = lookupDLaiEntry(ctx, p+1, ailen, &resolvedAI, &resolvedAIlen);
 		if (!entry)
 			break;
 
-		if (isDLpkey(ctx, entry)) {		// Found root of DL path info
+		if (isDLpkey(ctx, resolvedAI, resolvedAIlen)) {		// Found root of DL path info
 			dp = p;
 			break;
 		}
@@ -746,9 +769,8 @@ bool gs1_parseDLuri(gs1_encoder* const ctx, char* const dlData, char* const data
 	while (*p) {
 
 		const struct aiEntry* entry;
-		size_t ailen;
-		const char *ai;
-		bool fromAlpha;
+		size_t ailen, resolvedAIlen;
+		const char *ai, *resolvedAI;
 
 		assert(*p == '/');
 		r = strchr(++p, '/');
@@ -757,7 +779,7 @@ bool gs1_parseDLuri(gs1_encoder* const ctx, char* const dlData, char* const data
 		// Process the AI which is known to be valid since we previously walked over it
 		ai = p;
 		ailen = (size_t)(r-p);
-		entry = lookupDLaiEntry(ctx, ai, ailen, &fromAlpha);
+		entry = lookupDLaiEntry(ctx, ai, ailen, &resolvedAI, &resolvedAIlen);
 		assert(entry);
 
 		// Now process the AI value
@@ -766,7 +788,7 @@ bool gs1_parseDLuri(gs1_encoder* const ctx, char* const dlData, char* const data
 		while (*p && *p != '/') p++;	// Find next '/' or end of string
 
 		if (!parseDLAIvaluePair(ctx, entry, ai, ailen, (size_t)(p-r),
-					fromAlpha, (uint8_t)numPathAIs,
+					resolvedAI, resolvedAIlen, (uint8_t)numPathAIs,
 					&fnc1req, dataStr, &dataStr_len))
 			goto fail;
 
@@ -816,7 +838,7 @@ bool gs1_parseDLuri(gs1_encoder* const ctx, char* const dlData, char* const data
 		}
 
 		if (!parseDLAIvaluePair(ctx, entry, ai, ailen, (size_t)(r-e-1),
-					false, DL_PATH_ORDER_ATTRIBUTE,
+					ai, ailen, DL_PATH_ORDER_ATTRIBUTE,
 					&fnc1req, dataStr, &dataStr_len))
 			goto fail;
 
@@ -853,7 +875,7 @@ no_query_params:
 
 		assert(ai->dlPathOrder != DL_PATH_ORDER_ATTRIBUTE && ai->dlPathOrder < numPathAIs);
 
-		memcpy(pathAIseq[ai->dlPathOrder], ai->aiEntry->ai, ai->aiEntry->ailen + 1);
+		copyAI(pathAIseq[ai->dlPathOrder], ai->ai, ai->ailen);
 
 	}
 	if (!isValidDLpathAIseq(ctx, (const char (*)[MAX_AI_LEN+1])pathAIseq, numPathAIs)) {
@@ -912,7 +934,7 @@ no_query_params:
 			for (j = 1; j <= numPathAIs; j++) {
 
 				memcpy(&seq[0], &pathAIseq[0], (size_t)j * sizeof(seq[0]));
-				memcpy(seq[j], ai->aiEntry->ai, ai->aiEntry->ailen + 1);	// Includes NULL
+				copyAI(seq[j], ai->ai, ai->ailen);
 				memcpy(&seq[j+1], &pathAIseq[j], (size_t)(numPathAIs-j) * sizeof(seq[0]));
 
 				if (getDLpathAIseqEntry(ctx, (const char (*)[MAX_AI_LEN+1])seq, numPathAIs + 1) != -1) {
@@ -996,6 +1018,10 @@ static bool emitDLAIvaluePair(char** const pp, size_t* const avail, const struct
 }
 
 
+// The emitted-AI bitfield in gs1_generateDLuri holds a bit for each AI element
+GS1_ENCODERS_STATIC_ASSERT(CHAR_BIT * sizeof(uint64_t) >= MAX_AIS);
+
+
 /*
  *  Generate a DL URI from the AI data
  *
@@ -1011,30 +1037,21 @@ char* gs1_generateDLuri(gs1_encoder* const ctx, const char* const stem) {
 	bool emitFixed;
 	const char *stem_to_use;
 	const struct aiValue* pathAIs[MAX_AIS] = { NULL };
-	uint64_t outputAIbitfield[157] = { 0 };		// Track when an AI is emitted
+	uint64_t emittedAIs = 0;			// Bit i is set once ctx->aiData[i] is emitted
 	gs1_tok_t tok;
 	bool more;
 
-#define GS1_AI_OUTPUT_VAL(ai, val) do {								\
-	uint8_t k;										\
-	for (k = 0, val = 0; k < (ai)->ailen; k++)						\
-		val = (uint16_t)(val * 10 + ((ai)->ai[k] - '0'));				\
-} while (0)
-
 #define GS1_SET_AI_OUTPUT(ai) do {								\
-	uint16_t val;										\
-	int w = CHAR_BIT * sizeof(outputAIbitfield[0]);						\
-	GS1_AI_OUTPUT_VAL(ai, val);								\
-	assert((size_t)(val/w) < sizeof(outputAIbitfield) / sizeof(outputAIbitfield[0]));	\
-	outputAIbitfield[val/w] |= (UINT64_C(1) << (w-1) >> (val%w));				\
+	assert((ai) >= ctx->aiData && (ai) < ctx->aiData + ctx->numAIs);			\
+	emittedAIs |= UINT64_C(1) << ((ai) - ctx->aiData);					\
 } while (0)
 
 #define GS1_GET_AI_OUTPUT(ai, exists) do {							\
-	uint16_t val;										\
-	int w = CHAR_BIT * sizeof(outputAIbitfield[0]);						\
-	GS1_AI_OUTPUT_VAL(ai, val);								\
-	assert((size_t)(val/w) < sizeof(outputAIbitfield) / sizeof(outputAIbitfield[0]));	\
-	exists = (outputAIbitfield[val/w] & (UINT64_C(1) << (w-1) >> (val%w))) != 0;		\
+	int j;											\
+	for (exists = false, j = 0; !exists && j < ctx->numAIs; j++)				\
+		exists = ((emittedAIs >> j) & 1) &&					\
+			 ctx->aiData[j].ailen == (ai)->ailen &&					\
+			 memcmp(ctx->aiData[j].ai, (ai)->ai, (ai)->ailen) == 0;			\
 } while (0)
 
 	assert(ctx);
@@ -1081,7 +1098,7 @@ char* gs1_generateDLuri(gs1_encoder* const ctx, const char* const stem) {
 
 		assert(ai->aiEntry);
 
-		memcpy(seq[0], ai->aiEntry->ai, ai->aiEntry->ailen + 1);	// Includes NULL
+		copyAI(seq[0], ai->ai, ai->ailen);
 		if ((ke = getDLpathAIseqEntry(ctx, (const char (*)[MAX_AI_LEN+1])seq, 1)) != -1) {
 			keyEntry = ke;
 			key = ctx->dlKeyQualifiers[keyEntry];
@@ -1114,6 +1131,7 @@ char* gs1_generateDLuri(gs1_encoder* const ctx, const char* const stem) {
 		tok2 = (gs1_tok_t) { .len = 0 };
 		more2 = gs1_tokenise(ctx->dlKeyQualifiers[keyEntry], ' ', &tok2);
 		assert(more2);
+		(void)more2;				// Only read by assert()
 		if (tok2.len != key_len || strncmp(tok2.ptr, key, key_len) != 0)
 			break;
 
@@ -1252,7 +1270,6 @@ too_long:
 	*ctx->outStr = '\0';
 	return NULL;
 
-#undef GS1_AI_OUTPUT_VAL
 #undef GS1_SET_AI_OUTPUT
 #undef GS1_GET_AI_OUTPUT
 
@@ -1269,12 +1286,14 @@ too_long:
 static void do_test_parseDLuri(gs1_encoder* const ctx, const char* const file, const int line, const gs1_encoder_err_t expect_err, const char* const dlData, const char* const expect) {
 
 	const bool should_succeed = expect_err == gs1_encoder_eNO_ERROR;
-	char in[256] = {0};
-	char out[256];
+	static char in[MAX_DATA+1];
+	static char out[MAX_DATA+1];		// gs1_parseDLuri may write up to MAX_DATA
 	char casename[256];
 
 	snprintf(casename, sizeof(casename), "%s:%d: %s => %s", file, line, dlData, expect);
 	TEST_CASE(casename);
+
+	if (strlen(dlData) > MAX_DATA) return;	// Outside gs1_parseDLuri's contract; setDataStr rejects it
 
 	ctx->numAIs = 0;
 	ctx->numSortedAIs = 0;
@@ -1782,13 +1801,14 @@ void test_dl_parseDLuri(void) {
 	test_parseDLuri(OK, "https://a/01/12312312312333/10/A%4gB", "^011231231231233310A%4gB");
 
 
+#if MAX_DATA >= 31 + MAX_AI_VALUE_LEN + 1	// "https://a/01/12312312312333?99=" then the value
 	/*
 	 *  MAX_AI_VALUE_LEN boundary: AI (99) accepts X..90 in query
 	 *
 	 */
 	{
 		char dlbuf[512] = {0};
-		char outbuf[512];
+		static char outbuf[MAX_DATA+1];
 		char *p;
 		int j;
 
@@ -1812,6 +1832,7 @@ void test_dl_parseDLuri(void) {
 		TEST_CHECK(!gs1_parseDLuri(ctx, dlbuf, outbuf));	// 91 chars, too long
 		TEST_CHECK(ctx->err == gs1_encoder_eAI_VALUE_IS_TOO_LONG);
 	}
+#endif
 
 
 	/*
@@ -1820,9 +1841,10 @@ void test_dl_parseDLuri(void) {
 	 *  because TOO_MANY_AIS fails the parser before validation runs.
 	 *
 	 */
+#if MAX_DATA >= 28 + 6 * MAX_AIS - 1	// "https://a/01/12312312312333?" then "99=XY" joined by "&"
 	{
 		char dlbuf[1024] = {0};
-		char outbuf[1024];
+		static char outbuf[MAX_DATA+1];
 		char *p;
 		int j;
 
@@ -1848,15 +1870,17 @@ void test_dl_parseDLuri(void) {
 		TEST_CHECK(strstr(ctx->errMsg, "Too many AIs") != NULL);
 		TEST_MSG("Expected TOO_MANY_AIS, got: %s", ctx->errMsg);
 	}
+#endif
 
 
 	/*
 	 *  MAX_AIS boundary via ignored (non-AI) query parameters
 	 *
 	 */
+#if MAX_DATA >= 28 + 3 * MAX_AIS - 1	// "https://a/01/12312312312333?" then "XY" joined by "&"
 	{
 		char dlbuf[1024] = {0};
-		char outbuf[1024];
+		static char outbuf[MAX_DATA+1];
 		char *p;
 		int j;
 
@@ -1876,6 +1900,7 @@ void test_dl_parseDLuri(void) {
 		TEST_CHECK(ctx->err == gs1_encoder_eTOO_MANY_AIS);
 		TEST_MSG("Err: %s", ctx->errMsg);
 	}
+#endif
 
 
 	/*
@@ -2136,11 +2161,10 @@ void test_dl_testValidateDLpathAIseq(void) {
 		char *p;
 
 		for (num = 0, p = casename; *seq[i][num]; num++, p += n) {
-			n = snprintf(p, sizeof(casename) - (size_t)(p - casename), "%s ", seq[i][num]);
+			n = snprintf(p, sizeof(casename) - (size_t)(p - casename), "%s%s", num ? " " : "", seq[i][num]);
 			assert(n >= 0 || n < (int)(sizeof(casename) - (size_t)(p - casename)));
 		}
 		assert(num > 0);		// Every case has at least one AI
-		*(p-1) = '\0';
 		TEST_CASE(casename);
 
 		TEST_CHECK(isValidDLpathAIseq(ctx, seq[i], num));
@@ -2250,6 +2274,8 @@ void test_dl_generateDLuri(void) {
 
 	gs1_encoder_setValidationEnabled(ctx, gs1_encoder_vUNKNOWN_AI_NOT_DL_ATTR, false);				// ... unless when explicitly permitted
 	test_testGenerateDLuri(OK, "https://example.com", "(01)12312312312326(99)000001(89)XXX(95)INT","https://example.com/01/12312312312326?99=000001&89=XXX&95=INT");
+	test_testGenerateDLuri(OK, "https://example.com", "(01)12312312312326(0710)X(710)Y","https://example.com/01/12312312312326?0710=X&710=Y");	// Equal in value, but distinct AIs
+	test_testGenerateDLuri(OK, "https://example.com", "(01)12312312312326(710)Y(0710)X","https://example.com/01/12312312312326?710=Y&0710=X");
 	gs1_encoder_setValidationEnabled(ctx, gs1_encoder_vUNKNOWN_AI_NOT_DL_ATTR, true);
 	gs1_encoder_setPermitUnknownAIs(ctx, false);
 
@@ -2313,7 +2339,7 @@ void test_dl_generateDLuri(void) {
 			"(01)12312312312326(99)123456",		// Path and query attribute
 		};
 		const size_t cap = sizeof(ctx->outStr);
-		char stembuf[2*MAX_DATA + 16];
+		char stembuf[SIZEOF_FIELD(struct gs1_encoder, outStr) + 16];
 		size_t d;
 
 		for (d = 0; d < sizeof(datasets) / sizeof(datasets[0]); d++) {
@@ -2360,6 +2386,8 @@ void test_dl_generateDLuri(void) {
 }
 
 
+#ifndef EXCLUDE_SYNTAX_DICTIONARY_LOADER
+
 void test_dl_allocFailures(void) {
 
 	gs1_encoder* ctx;
@@ -2371,7 +2399,7 @@ void test_dl_allocFailures(void) {
 	/*
 	 *  Allocation sequence for gs1_populateDLkeyQualifiers:
 	 *    1: dlKeyQualifiers initial malloc
-	 *    2: first gs1_strdup_alloc for key
+	 *    2: first malloc for key
 	 *    3: first q_new malloc for qualifier combo
 	 *    ...
 	 *
@@ -2389,7 +2417,7 @@ void test_dl_allocFailures(void) {
 
 	/*
 	 *  Allocs 2..5: exercise progressively later allocation failures
-	 *  in addDLkeyQualifiers (realloc, gs1_strdup_alloc, qualifier
+	 *  in addDLkeyQualifiers (realloc, key malloc, qualifier
 	 *  combo malloc)
 	 *
 	 */
@@ -2411,7 +2439,34 @@ void test_dl_allocFailures(void) {
 }
 
 
-#ifndef EXCLUDE_SYNTAX_DICTIONARY_LOADER
+#ifndef EXCLUDE_EMBEDDED_AI_TABLE
+
+void test_dl_embeddedKeyQualifiers(void) {
+
+	gs1_encoder *ctx;
+	const char *const *embedded;
+	int num, i;
+
+	TEST_ASSERT((ctx = gs1_encoder_init_ex(NULL, NULL)) != NULL);	// Embedded table
+	assert(ctx);
+	embedded = ctx->dlKeyQualifiers;
+	num = ctx->numDLkeyQualifiers;
+	TEST_CHECK(ctx->dlKeyQualifiersOwned == NULL);
+
+	// The list precomputed by build-embedded-ai-table.pl matches one built from the embedded table
+	TEST_ASSERT(gs1_populateDLkeyQualifiers(ctx));
+	TEST_CHECK(ctx->numDLkeyQualifiers == num);
+	for (i = 0; i < num && i < ctx->numDLkeyQualifiers; i++) {
+		TEST_CHECK(strcmp(ctx->dlKeyQualifiers[i], embedded[i]) == 0);
+		TEST_MSG("Entry %d: built '%s'; precomputed '%s'", i, ctx->dlKeyQualifiers[i], embedded[i]);
+	}
+
+	gs1_encoder_free(ctx);
+
+}
+
+#endif  /* EXCLUDE_EMBEDDED_AI_TABLE */
+
 
 void test_dl_keyQualifierLimit(void) {
 
@@ -2450,6 +2505,46 @@ void test_dl_keyQualifierLimit(void) {
 #endif  /* EXCLUDE_EMBEDDED_AI_TABLE */
 
 	remove(path);
+
+}
+
+void test_dl_rangedAIs(void) {
+
+	const char* const path = "test-syndict-ranges.txt";
+	gs1_encoder_init_opts_t opts = { .struct_size = sizeof(opts), .syntaxDictionary = path };
+	FILE *fp;
+	gs1_encoder *ctx;
+	const char *uri;
+
+	// Keys, qualifiers and convenience alphas that are not the first AI of their range
+	fp = fopen(path, "wb");
+	TEST_ASSERT(fp != NULL);
+	if (!fp) return;
+	fputs("01         *?  N14,csum,gcppos2  dlpkey       # GTIN\n", fp);
+	fputs("15-17      *?  N6,yymmd0                      # DATE\n", fp);
+	fputs("8017-8018   ?  N18,csum,gcppos2  dlpkey=8019  # GSRN\n", fp);
+	fputs("8019        ?  N..10                          # SRIN\n", fp);
+	fclose(fp);
+	TEST_ASSERT((ctx = gs1_encoder_init_ex(NULL, &opts)) != NULL);
+	remove(path);
+	if (!ctx) return;
+	ctx->permitConvenienceAlphas = true;			// No API so we hack this
+
+	TEST_CHECK(gs1_encoder_setDataStr(ctx, "https://a/8018/123456789012345675/8019/123"));
+	TEST_CHECK(strcmp(gs1_encoder_getAIdataStr(ctx), "(8018)123456789012345675(8019)123") == 0);
+	TEST_CHECK(gs1_encoder_setDataStr(ctx, "https://a/gsrn/123456789012345675/srin/123"));
+	TEST_CHECK(strcmp(gs1_encoder_getAIdataStr(ctx), "(8018)123456789012345675(8019)123") == 0);
+	TEST_CHECK(gs1_encoder_setDataStr(ctx, "https://a/01/12312312312333?17=201225"));
+	TEST_CHECK(strcmp(gs1_encoder_getAIdataStr(ctx), "(01)12312312312333(17)201225") == 0);
+	TEST_CHECK(!gs1_encoder_setDataStr(ctx, "https://a/8018/123456789012345675?8019=123"));
+	TEST_CHECK(ctx->err == gs1_encoder_eAI_SHOULD_BE_IN_PATH_INFO);
+
+	TEST_CHECK(gs1_encoder_setAIdataStr(ctx, "(8018)123456789012345675(8019)123"));
+	TEST_CHECK((uri = gs1_encoder_getDLuri(ctx, "https://a")) != NULL && strcmp(uri, "https://a/8018/123456789012345675/8019/123") == 0);
+	TEST_CHECK(gs1_encoder_setAIdataStr(ctx, "(01)12312312312333(16)201225"));
+	TEST_CHECK((uri = gs1_encoder_getDLuri(ctx, "https://a")) != NULL && strcmp(uri, "https://a/01/12312312312333?16=201225") == 0);
+
+	gs1_encoder_free(ctx);
 
 }
 

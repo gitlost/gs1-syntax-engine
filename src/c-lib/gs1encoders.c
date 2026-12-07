@@ -20,7 +20,9 @@
 
 #include <assert.h>
 #include <stdbool.h>
+#include <stddef.h>
 #include <stdint.h>
+#include <stdio.h>
 #include <stdlib.h>					// IWYU pragma: keep
 #include <string.h>
 
@@ -110,32 +112,35 @@ gs1_encoder* gs1_encoder_init_ex(void *mem, const gs1_encoder_init_opts_t *opts)
 		if (unlikely(ctx == NULL))
 			RETURN_FAIL(GS1_ENCODERS_INIT_FAILED_NO_MEM, "Failed to allocate memory for encoder context");
 	} else {  // Use the provided storage
+		// cppcheck-suppress unusedStructMember ; c exists only to offset x by the alignment
+		struct gs1_alignof_ctx { char c; gs1_encoder x; };	// Offset of x is the context's alignment, without C11's _Alignof
+		assert((uintptr_t)mem % offsetof(struct gs1_alignof_ctx, x) == 0);	// Misaligned storage faults on some cores
 		ctx = mem;
 	}
 
 	GS1_ENCODERS_UNPOISON_GUARDS(GS1_ENCODER_GUARDS, ctx);	// Clear any poison left from a prior use of caller-provided storage
 
-	// Set default parameters
-	ctx = memcpy(ctx, (&(struct gs1_encoder) {
-		.localAlloc = !mem,
-		.sym = gs1_encoder_sNONE,
-		.addCheckDigit = false,
-		.permitUnknownAIs = false,
-		.permitZeroSuppressedGTINinDLuris = false,
-		.permitConvenienceAlphas = false,
-		.includeDataTitlesInHRI = false,
-		.aiTable = NULL,
-		.aiTableEntries = 0,
-		.aiTableIsDynamic = false,
-		.dlKeyQualifiers = NULL,
-		.numDLkeyQualifiers = 0,
-		.numAIs = 0,
-		.numSortedAIs = 0,
-		.dataStr = { 0 },
-		.errMsg = { 0 },
-		.linterErr = GS1_LINTER_OK,
-		.linterErrMarkup = { 0 }
-	}), sizeof(struct gs1_encoder));
+	// Set default parameters in place, since a compound literal of the context is built on the stack
+	memset(ctx, 0, sizeof(struct gs1_encoder));
+	ctx->localAlloc = !mem;
+	ctx->sym = gs1_encoder_sNONE;
+	ctx->addCheckDigit = false;
+	ctx->permitUnknownAIs = false;
+	ctx->permitZeroSuppressedGTINinDLuris = false;
+	ctx->permitConvenienceAlphas = false;
+	ctx->includeDataTitlesInHRI = false;
+	ctx->aiTable = NULL;
+	ctx->aiTableEntries = 0;
+	ctx->aiTableOwned = NULL;
+	ctx->dlKeyQualifiers = NULL;
+	ctx->dlKeyQualifiersOwned = NULL;
+	ctx->numDLkeyQualifiers = 0;
+	ctx->numAIs = 0;
+	ctx->numSortedAIs = 0;
+	*ctx->dataStr = '\0';
+	*ctx->errMsg = '\0';
+	ctx->linterErr = GS1_LINTER_OK;
+	*ctx->linterErrMarkup = '\0';
 
 	GS1_ENCODERS_POISON_GUARDS(GS1_ENCODER_GUARDS, ctx);
 
@@ -177,6 +182,7 @@ gs1_encoder* gs1_encoder_init_ex(void *mem, const gs1_encoder_init_opts_t *opts)
 #endif
 	}
 
+	// LCOV_EXCL_START: only fails under EXCLUDE_EMBEDDED_AI_TABLE; otherwise setAItable falls back to embedded
 	if (!gs1_setAItable(ctx, sd)) {
 
 		gs1_encoder_init_status_t localStatus;
@@ -186,18 +192,17 @@ gs1_encoder* gs1_encoder_init_ex(void *mem, const gs1_encoder_init_opts_t *opts)
 		case gs1_encoder_eFAILED_TO_REALLOC_FOR_KEY_QUALIFIERS:
 			localStatus = GS1_ENCODERS_INIT_FAILED_NO_MEM;
 			break;
-		// LCOV_EXCL_START: only reachable under EXCLUDE_EMBEDDED_AI_TABLE; otherwise setAItable falls back to embedded
 		case gs1_encoder_eAI_TABLE_BROKEN_PREFIXES_DIFFER_IN_LENGTH:
 			localStatus = GS1_ENCODERS_INIT_FAILED_AI_TABLE_CORRUPT;
 			break;
 		default:
 			localStatus = GS1_ENCODERS_INIT_FAILED_NO_EMBEDDED_TABLE;
 			break;
-		// LCOV_EXCL_STOP
 		}
 		RETURN_FAIL(localStatus, ctx->errMsg);
 
 	}
+	// LCOV_EXCL_STOP
 	gs1_loadValidationTable(ctx);
 
 	return ctx;
@@ -230,9 +235,9 @@ void gs1_encoder_free(gs1_encoder* const ctx) {
 	reset_error(ctx);
 
 #ifndef EXCLUDE_SYNTAX_DICTIONARY_LOADER
-	if (ctx->aiTable && ctx->aiTableIsDynamic) {
-		gs1_freeSyntaxDictionaryEntries(ctx, ctx->aiTable);
-		GS1_ENCODERS_FREE(ctx->aiTable);
+	if (ctx->aiTableOwned) {
+		gs1_freeSyntaxDictionaryEntries(ctx, ctx->aiTableOwned);
+		GS1_ENCODERS_FREE(ctx->aiTableOwned);
 	}
 #endif
 
@@ -321,7 +326,7 @@ bool gs1_encoder_setValidateAIassociations(gs1_encoder* const ctx, const bool va
 bool gs1_encoder_getValidationEnabled(gs1_encoder* const ctx, const gs1_encoder_validations_t validation) {
 	assert(ctx);
 	reset_error(ctx);
-	if ((signed int)validation < 0 || validation >= gs1_encoder_vNUMVALIDATIONS) {  // Cast satisfies "unsigned enum < 0" checks
+	if ((unsigned int)validation >= (unsigned int)gs1_encoder_vNUMVALIDATIONS) {  // Rejects negatives too, whatever the enum's size and signedness
 		SET_ERR(UNKNOWN_VALIDATION);
 		return false;
 	}
@@ -330,7 +335,7 @@ bool gs1_encoder_getValidationEnabled(gs1_encoder* const ctx, const gs1_encoder_
 bool gs1_encoder_setValidationEnabled(gs1_encoder* const ctx, const gs1_encoder_validations_t validation, const bool enabled) {
 	assert(ctx);
 	reset_error(ctx);
-	if ((signed int)validation < 0 || validation >= gs1_encoder_vNUMVALIDATIONS) {  // Cast satisfies "unsigned enum < 0" checks
+	if ((unsigned int)validation >= (unsigned int)gs1_encoder_vNUMVALIDATIONS) {  // Rejects negatives too, whatever the enum's size and signedness
 		SET_ERR(UNKNOWN_VALIDATION);
 		return false;
 	}
@@ -448,7 +453,7 @@ bool gs1_encoder_setAIdataStr(gs1_encoder* const ctx, const char* const aiData) 
 			goto fail;
 
 		p = ctx->dataStr + strlen(ctx->dataStr);
-		// LCOV_EXCL_START: unreachable while MAX_AIS x MAX_AI_VALUE_LEN caps the linear output far below MAX_DATA; defence in depth for the capacity arithmetic below
+		// LCOV_EXCL_START: reachable only when GS1_ENCODERS_MAX_DATA is small enough for MAX_AIS AIs to fill it, as test_api_dataStr checks in such builds
 		if ((size_t)(p - ctx->dataStr) >= MAX_DATA) {	// No room for separator and composite component
 			SET_ERR_V(DATA_TOO_LONG, MAX_DATA);
 			goto fail;
@@ -490,7 +495,6 @@ char* gs1_encoder_getAIdataStr(gs1_encoder* const ctx) {
 
 	int i, j;
 	char *p = ctx->outStr;
-	size_t len;
 
 	assert(ctx);
 	assert(ctx->numAIs <= MAX_AIS);
@@ -504,13 +508,13 @@ char* gs1_encoder_getAIdataStr(gs1_encoder* const ctx) {
 		if (ai->kind == aiValue_aival) {
 			// Worst case write for this AI: "(AI)" plus every value byte
 			// escaped as "\(", with the '<' leaving room for the trailing NUL
-			len = (size_t)ai->ailen + 2 + 2*(size_t)ai->vallen;
-			assert(len < sizeof(ctx->outStr) - (size_t)(p - ctx->outStr));
+			assert((size_t)ai->ailen + 2 + 2*(size_t)ai->vallen <
+			       sizeof(ctx->outStr) - (size_t)(p - ctx->outStr));
 			*p++ = '(';
 			memcpy(p, ai->ai, ai->ailen);
 			p += ai->ailen;
 			*p++ = ')';
-			for (j = 0; j < ai->vallen; j++) {
+			for (j = 0; j < (int)ai->vallen; j++) {
 				if (ai->value[j] == '(')	// Escape data "("
 					*p++ = '\\';
 				*p++ = ai->value[j];
@@ -581,10 +585,9 @@ int gs1_encoder_getHRI(gs1_encoder* const ctx, char*** const out) {
 			title_len = strlen(ai->aiEntry->title);
 
 		/*
-		 *  "data_title (AI) VALUE" or "(AI) VALUE". The AI value, data title
-		 *  and AI count limits guarantee (see the outStr line-budget assert)
-		 *  that each line fits its share of outStr, so MAX_AIS lines cannot
-		 *  overrun it.
+		 *  "data_title (AI) VALUE" or "(AI) VALUE". The AI value, data title,
+		 *  AI count and input length limits guarantee that the lines fit
+		 *  outStr (see OUTSTR_HRI).
 		 *
 		 */
 		ctx->outHRI[j] = p;
@@ -926,6 +929,31 @@ __ATTR_PURE ptrdiff_t gs1_binarySearch(const void* const needle, const void* con
 }
 
 
+/*
+ *  Stable sort with the interface of qsort, for the short arrays of pointers
+ *  that we sort: smaller than the C library's qsort, and faster for few elements
+ *
+ */
+void gs1_insertionSort(void* const base, const size_t nmemb, const size_t size, int (* const compar)(const void* a, const void* b)) {
+
+	unsigned char* const b = (unsigned char*)base;
+	unsigned char tmp[sizeof(void*)];
+	size_t i, j;
+
+	assert(size <= sizeof(tmp));
+
+	for (i = 1; i < nmemb; i++) {
+		for (j = i; j > 0 && compar(b + (j-1) * size, b + i * size) > 0; j--);
+		if (j == i)		// Already in place
+			continue;
+		memcpy(tmp, b + i * size, size);
+		memmove(b + (j+1) * size, b + j * size, (i-j) * size);
+		memcpy(b + j * size, tmp, size);
+	}
+
+}
+
+
 #ifdef UNIT_TESTS
 
 #define TEST_NO_MAIN
@@ -939,11 +967,44 @@ int test_gcp_lookup_result = 0;
 int test_gcp_lookup_countdown = 0;
 
 // Used to test compile-time buffer allocation for the gs1encoder instance
-static uint8_t static_buf[sizeof(gs1_encoder)];
+static gs1_encoder static_buf;		// Caller-provided storage must be aligned as for the context
 
-// Sizable buffer on the heap so that we don't exhaust the stack
-char bigbuffer[MAX_DATA+5];
+// The MAX_AIS boundary tests need MAX_AIS + 1 AIs "^99XY" and a composite separator
+#define TEST_MAX_AIS_INPUT_FITS (MAX_DATA >= 5 * (MAX_AIS + 1) + 1)
 
+// Sizable buffer on the heap so that we don't exhaust the stack; also holds the
+// bracketed form of the MAX_AIS boundary inputs, and of the input that fills
+// MAX_DATA, which is longer by "(" for each of up to 9 AIs then "|(10)A"
+char bigbuffer[GS1_ENCODERS_MAX_OF(MAX_DATA + 9 + 7, 6 * (MAX_AIS + 1) + 2)];
+
+
+static int compareTens(const void* const a, const void* const b) {
+	return *(const int*)a / 10 - *(const int*)b / 10;
+}
+
+void test_api_insertionSort(void) {
+
+	static const struct {
+		int in[8];
+		int out[8];
+		size_t n;
+	} tests[] = {
+		{ { 0 },                              { 0 },                              0 },
+		{ { 42 },                             { 42 },                             1 },
+		{ { 70, 60, 50, 40, 30, 20, 10, 0 },  { 0, 10, 20, 30, 40, 50, 60, 70 },  8 },
+		{ { 31, 10, 32, 11, 33, 0, 12, 34 },  { 0, 10, 11, 12, 31, 32, 33, 34 },  8 },	// Stable among equal tens
+	};
+	size_t i;
+	int a[8];
+
+	for (i = 0; i < SIZEOF_ARRAY(tests); i++) {
+		TEST_CASE_("Case %d", (int)i);
+		memcpy(a, tests[i].in, sizeof(a));
+		gs1_insertionSort(a, tests[i].n, sizeof(a[0]), compareTens);
+		TEST_CHECK(memcmp(a, tests[i].out, tests[i].n * sizeof(a[0])) == 0);
+	}
+
+}
 
 void test_api_getVersion(void) {
 	const char *version = gs1_encoder_getVersion();
@@ -1603,6 +1664,7 @@ void test_api_dataStr(void) {
 	TEST_CHECK(gs1_encoder_setDataStr(ctx, bigbuffer));   // Maximum length
 
 
+#if TEST_MAX_AIS_INPUT_FITS
 	/*
 	 *  MAX_AIS boundary via raw AI data (linear-only path)
 	 *
@@ -1698,6 +1760,38 @@ void test_api_dataStr(void) {
 		TEST_CHECK(!gs1_encoder_setDataStr(ctx, bigbuffer));	// 63 + 1 sep + 1 = 65, overflows in composite
 		TEST_CHECK(ctx->err == gs1_encoder_eTOO_MANY_AIS);
 	}
+#endif
+
+
+#if MAX_DATA <= 9 * (3 + MAX_AI_VALUE_LEN)
+	/*
+	 *  gs1_encoder_setAIdataStr: linear component that exactly fills MAX_DATA
+	 *  leaves no room for the composite separator. AIs (91) to (99) of
+	 *  X..MAX_AI_VALUE_LEN each contribute 3 bytes and their value.
+	 *
+	 */
+	{
+		const int n = (MAX_DATA + 3 + MAX_AI_VALUE_LEN - 1) / (3 + MAX_AI_VALUE_LEN);
+		const int vtotal = MAX_DATA - 3 * n;
+		char *p = bigbuffer;
+		int j;
+
+		for (j = 0; j < n; j++) {
+			const int vlen = vtotal / n + (j < vtotal % n ? 1 : 0);
+			*p++ = '('; *p++ = '9'; *p++ = (char)('1' + j); *p++ = ')';
+			memset(p, 'A', (size_t)vlen);
+			p += vlen;
+		}
+		*p = '\0';
+		assert((size_t)(p - bigbuffer) + sizeof("|(10)A") <= sizeof(bigbuffer));
+		TEST_CHECK(gs1_encoder_setAIdataStr(ctx, bigbuffer));
+		TEST_CHECK(strlen(gs1_encoder_getDataStr(ctx)) == MAX_DATA);	// Linear alone fits exactly
+
+		strcpy(p, "|(10)A");
+		TEST_CHECK(!gs1_encoder_setAIdataStr(ctx, bigbuffer));
+		TEST_CHECK(ctx->err == gs1_encoder_eDATA_TOO_LONG);
+	}
+#endif
 
 
 	/*
@@ -1734,6 +1828,7 @@ void test_api_dataStr(void) {
 	}
 
 
+#if TEST_MAX_AIS_INPUT_FITS
 	/*
 	 *  gs1_encoder_setAIdataStr: MAX_AIS boundary via composite
 	 *
@@ -1756,6 +1851,7 @@ void test_api_dataStr(void) {
 		TEST_CHECK(!gs1_encoder_setAIdataStr(ctx, bigbuffer));
 		TEST_CHECK(ctx->err == gs1_encoder_eTOO_MANY_AIS);
 	}
+#endif
 
 
 	/*
@@ -1998,14 +2094,16 @@ void test_api_getHRI(void) {
 	TEST_CHECK(strcmp(hri[3], "(98) XYZ") == 0);
 
 	// HRI from GS1 Digital Link URI with extra ignored query params
-	TEST_ASSERT(gs1_encoder_setDataStr(ctx, "https://a/01/12312312312333/22/TESTING?singleton&99=ABC%2d123&compound1=QWERTY&98=XYZ&compound2=12345"));
-	TEST_ASSERT((numAIs = gs1_encoder_getHRI(ctx, &hri)) == 4);
-	TEST_ASSERT(hri != NULL);
-	assert(hri);
-	TEST_CHECK(strcmp(hri[0], "(01) 12312312312333") == 0);
-	TEST_CHECK(strcmp(hri[1], "(22) TESTING") == 0);
-	TEST_CHECK(strcmp(hri[2], "(99) ABC-123") == 0);
-	TEST_CHECK(strcmp(hri[3], "(98) XYZ") == 0);
+	if (!TEST_REJECTED_AS_TOO_LONG(gs1_encoder_setDataStr, ctx, "https://a/01/12312312312333/22/TESTING?singleton&99=ABC%2d123&compound1=QWERTY&98=XYZ&compound2=12345")) {
+		TEST_ASSERT(gs1_encoder_setDataStr(ctx, "https://a/01/12312312312333/22/TESTING?singleton&99=ABC%2d123&compound1=QWERTY&98=XYZ&compound2=12345"));
+		TEST_ASSERT((numAIs = gs1_encoder_getHRI(ctx, &hri)) == 4);
+		TEST_ASSERT(hri != NULL);
+		assert(hri);
+		TEST_CHECK(strcmp(hri[0], "(01) 12312312312333") == 0);
+		TEST_CHECK(strcmp(hri[1], "(22) TESTING") == 0);
+		TEST_CHECK(strcmp(hri[2], "(99) ABC-123") == 0);
+		TEST_CHECK(strcmp(hri[3], "(98) XYZ") == 0);
+	}
 
 	// HRI from data with unknown AIs: (88), (89)
 	gs1_encoder_setPermitUnknownAIs(ctx, true);
@@ -2155,14 +2253,16 @@ void test_api_getDLignoredQueryParams(void) {
 	TEST_CHECK(strcmp(qp[0], "compound1=QWERTY") == 0);
 
 	// Singleton and compound non-numeric query parameters before and after
-	TEST_ASSERT(gs1_encoder_setDataStr(ctx, "https://a/01/12312312312333/22/TESTING?singleton1&compound1=QWERTY&99=ABC%2d123&singleton2&98=XYZ&compound2=12345"));
-	TEST_ASSERT((numAIs = gs1_encoder_getDLignoredQueryParams(ctx, &qp)) == 4);
-	TEST_ASSERT(qp != NULL);
-	assert(qp);
-	TEST_CHECK(strcmp(qp[0], "singleton1") == 0);
-	TEST_CHECK(strcmp(qp[1], "compound1=QWERTY") == 0);
-	TEST_CHECK(strcmp(qp[2], "singleton2") == 0);
-	TEST_CHECK(strcmp(qp[3], "compound2=12345") == 0);
+	if (!TEST_REJECTED_AS_TOO_LONG(gs1_encoder_setDataStr, ctx, "https://a/01/12312312312333/22/TESTING?singleton1&compound1=QWERTY&99=ABC%2d123&singleton2&98=XYZ&compound2=12345")) {
+		TEST_ASSERT(gs1_encoder_setDataStr(ctx, "https://a/01/12312312312333/22/TESTING?singleton1&compound1=QWERTY&99=ABC%2d123&singleton2&98=XYZ&compound2=12345"));
+		TEST_ASSERT((numAIs = gs1_encoder_getDLignoredQueryParams(ctx, &qp)) == 4);
+		TEST_ASSERT(qp != NULL);
+		assert(qp);
+		TEST_CHECK(strcmp(qp[0], "singleton1") == 0);
+		TEST_CHECK(strcmp(qp[1], "compound1=QWERTY") == 0);
+		TEST_CHECK(strcmp(qp[2], "singleton2") == 0);
+		TEST_CHECK(strcmp(qp[3], "compound2=12345") == 0);
+	}
 
 	// Ignored query param longer than 255 bytes must not have its recorded
 	// length truncated modulo 256 (regression for former uint8_t vallen)
@@ -2175,12 +2275,14 @@ void test_api_getDLignoredQueryParams(void) {
 		expect[300] = '\0';
 		n = snprintf(longbuf, sizeof(longbuf), "https://a/01/12312312312333/22/TESTING?%s", expect);
 		TEST_ASSERT(n > 0 && (size_t)n < sizeof(longbuf));
-		TEST_ASSERT(gs1_encoder_setDataStr(ctx, longbuf));
-		TEST_ASSERT((numAIs = gs1_encoder_getDLignoredQueryParams(ctx, &qp)) == 1);
-		TEST_ASSERT(qp != NULL);
-		assert(qp);
-		TEST_CHECK(strcmp(qp[0], expect) == 0);
-		TEST_MSG("Ignored query param truncated: got length %zu, expected 300", strlen(qp[0]));
+		if (!TEST_REJECTED_AS_TOO_LONG(gs1_encoder_setDataStr, ctx, longbuf)) {
+			TEST_ASSERT(gs1_encoder_setDataStr(ctx, longbuf));
+			TEST_ASSERT((numAIs = gs1_encoder_getDLignoredQueryParams(ctx, &qp)) == 1);
+			TEST_ASSERT(qp != NULL);
+			assert(qp);
+			TEST_CHECK(strcmp(qp[0], expect) == 0);
+			TEST_MSG("Ignored query param truncated: got length %zu, expected 300", strlen(qp[0]));
+		}
 	}
 
 	gs1_encoder_free(ctx);
@@ -2195,7 +2297,6 @@ DIAG_DISABLE_DEPRECATED_DECLARATIONS
 
 	gs1_encoder* ctx;
 	char buf[64];
-	size_t needed;
 
 	TEST_ASSERT((ctx = gs1_encoder_unit_test_init()) != NULL);
 	assert(ctx);
@@ -2204,20 +2305,24 @@ DIAG_DISABLE_DEPRECATED_DECLARATIONS
 	gs1_encoder_copyDLignoredQueryParams(ctx, (void*)buf, sizeof(buf));
 	TEST_CHECK(buf[0] == '\0');
 
-	TEST_ASSERT(gs1_encoder_setDataStr(ctx, "https://a/01/12312312312333/22/TESTING?singleton1&compound1=QWERTY&99=ABC%2d123&singleton2&98=XYZ&compound2=12345"));
-	TEST_CHECK((needed = gs1_encoder_getDLignoredQueryParamsSize(ctx)) == 55);
-	gs1_encoder_copyDLignoredQueryParams(ctx, (void*)buf, sizeof(buf));
-	TEST_CHECK(strcmp(buf, "singleton1&compound1=QWERTY&singleton2&compound2=12345") == 0);
-	TEST_CHECK(strlen(buf) == needed - 1);
+	if (!TEST_REJECTED_AS_TOO_LONG(gs1_encoder_setDataStr, ctx, "https://a/01/12312312312333/22/TESTING?singleton1&compound1=QWERTY&99=ABC%2d123&singleton2&98=XYZ&compound2=12345")) {
+		size_t needed;
 
-	// Check buffer too short returns empty string
-	gs1_encoder_copyDLignoredQueryParams(ctx, (void*)buf, needed - 1);
-	TEST_CHECK(buf[0] == '\0');
+		TEST_ASSERT(gs1_encoder_setDataStr(ctx, "https://a/01/12312312312333/22/TESTING?singleton1&compound1=QWERTY&99=ABC%2d123&singleton2&98=XYZ&compound2=12345"));
+		TEST_CHECK((needed = gs1_encoder_getDLignoredQueryParamsSize(ctx)) == 55);
+		gs1_encoder_copyDLignoredQueryParams(ctx, (void*)buf, sizeof(buf));
+		TEST_CHECK(strcmp(buf, "singleton1&compound1=QWERTY&singleton2&compound2=12345") == 0);
+		TEST_CHECK(strlen(buf) == needed - 1);
 
-	// max == 0 has no room even for a NUL, so nothing must be written
-	buf[0] = 'X';
-	gs1_encoder_copyDLignoredQueryParams(ctx, (void*)buf, 0);
-	TEST_CHECK(buf[0] == 'X');
+		// Check buffer too short returns empty string
+		gs1_encoder_copyDLignoredQueryParams(ctx, (void*)buf, needed - 1);
+		TEST_CHECK(buf[0] == '\0');
+
+		// max == 0 has no room even for a NUL, so nothing must be written
+		buf[0] = 'X';
+		gs1_encoder_copyDLignoredQueryParams(ctx, (void*)buf, 0);
+		TEST_CHECK(buf[0] == 'X');
+	}
 
 	gs1_encoder_free(ctx);
 
@@ -2238,10 +2343,11 @@ void test_api_allocFailures(void) {
 	 *  Allocation sequence when loading an explicit Syntax Dictionary
 	 *  (with no fallback, so each failure surfaces as init failure):
 	 *    1: ctx malloc in gs1_encoder_init_ex
-	 *    2: sd malloc in gs1_loadSyntaxDictionary
-	 *    3: first gs1_strdup_alloc — attrs
-	 *    4: first gs1_strdup_alloc — title
-	 *    5..N: further attrs/title strdups for each AI entry
+	 *    2: entries malloc in gs1_loadSyntaxDictionaryFromFile
+	 *    3: specs malloc in gs1_loadSyntaxDictionaryFromFile
+	 *    4: first gs1_strdup_alloc — attrs
+	 *    5..N: further title/attrs strdups for each AI entry, interleaved
+	 *          with growth of the entries and specs, then the final resize
 	 *    N+1: dlKeyQualifiers initial malloc
 	 *    N+2..: addDLkeyQualifiers allocs
 	 *
@@ -2258,46 +2364,58 @@ void test_api_allocFailures(void) {
 		TEST_CHECK(ctx == NULL);
 		test_alloc_fail_at = 0;
 
-		/* Alloc 2: sd malloc failure in gs1_loadSyntaxDictionary */
+#ifndef EXCLUDE_SYNTAX_DICTIONARY_LOADER
+		/* Alloc 2: entries malloc failure in gs1_loadSyntaxDictionaryFromFile */
 		test_alloc_fail_at = 2;
 		ctx = gs1_encoder_init_ex(NULL, &opts);
 		TEST_CHECK(ctx == NULL);
 		test_alloc_fail_at = 0;
 
-		/* Alloc 3: attrs strdup failure in parseSyntaxDictionaryEntry */
+		/* Alloc 3: specs malloc failure in gs1_loadSyntaxDictionaryFromFile */
 		test_alloc_fail_at = 3;
 		ctx = gs1_encoder_init_ex(NULL, &opts);
 		TEST_CHECK(ctx == NULL);
 		test_alloc_fail_at = 0;
 
-		/* Alloc 4: title strdup failure in parseSyntaxDictionaryEntry */
+		/* Alloc 4: attrs strdup failure in parseSyntaxDictionaryEntry */
 		test_alloc_fail_at = 4;
 		ctx = gs1_encoder_init_ex(NULL, &opts);
 		TEST_CHECK(ctx == NULL);
 		test_alloc_fail_at = 0;
+#endif
 	}
 
-	/*
-	 *  gs1_setAItable failure path: no syndict so we go straight
-	 *  to the embedded table. Alloc 2 is the dlKeyQualifiers
-	 *  initial malloc in gs1_populateDLkeyQualifiers, whose failure
-	 *  sets FAILED_TO_MALLOC_FOR_KEY_QUALIFIERS and exercises the
-	 *  error-classification switch in gs1_encoder_init_ex.
-	 *
-	 */
+#if defined(EXCLUDE_EMBEDDED_AI_TABLE) && !defined(EXCLUDE_SYNTAX_DICTIONARY_LOADER)
+	// Without an embedded table to fall back to, failing to build the DL key-qualifier list fails init
 	{
+		gs1_encoder_init_status_t status = GS1_ENCODERS_INIT_SUCCESS;
 		gs1_encoder_init_opts_t opts = {
-			.struct_size = sizeof(gs1_encoder_init_opts_t),
+			.struct_size		= sizeof(gs1_encoder_init_opts_t),
+			.status			= &status,
+			.syntaxDictionary	= "gs1-syntax-dictionary.txt",
 		};
-		test_alloc_fail_at = 2;
-		ctx = gs1_encoder_init_ex(NULL, &opts);
-		TEST_CHECK(ctx == NULL);
-		test_alloc_fail_at = 0;
+		bool sawNoMem = false;
+		int i;
+		for (i = 2; ; i++) {			// Alloc 1 is the context, whose failure is tested above
+			gs1_encoder *ctx2;
+			test_alloc_fail_at = i;
+			ctx2 = gs1_encoder_init_ex(NULL, &opts);
+			test_alloc_fail_at = 0;
+			if (ctx2) {
+				gs1_encoder_free(ctx2);
+				break;
+			}
+			// cppcheck-suppress knownConditionTrueFalse ; status is written through opts.status
+			sawNoMem |= (status == GS1_ENCODERS_INIT_FAILED_NO_MEM);
+		}
+		TEST_CHECK(sawNoMem);
 	}
+#endif
 
+#ifndef EXCLUDE_SYNTAX_DICTIONARY_LOADER
 	/*
 	 *  Loading an explicit Syntax Dictionary exercises the parser
-	 *  allocation path; alloc 2 (sd malloc) should still fail gracefully.
+	 *  allocation path; alloc 2 (entries malloc) should still fail gracefully.
 	 *
 	 */
 	{
@@ -2310,8 +2428,137 @@ void test_api_allocFailures(void) {
 		TEST_CHECK(ctx == NULL);
 		test_alloc_fail_at = 0;
 	}
+#endif
 
 }
+
+
+#ifndef EXCLUDE_EMBEDDED_AI_TABLE
+
+void test_api_initNoHeap(void) {
+
+	gs1_encoder *ctx;
+
+	// With caller-provided storage and the embedded table, init attempts no allocation
+	test_alloc_fail_at = 1;
+	ctx = gs1_encoder_init_ex(&static_buf, NULL);
+	TEST_CHECK(ctx != NULL);
+	TEST_CHECK(test_alloc_fail_at == 1);	// Counter untouched
+	test_alloc_fail_at = 0;
+
+	// Nothing to release, and gcc -fanalyzer misreads gs1_encoder_free() as freeing the static storage
+	(void)ctx;
+
+}
+
+#endif
+
+
+#ifndef EXCLUDE_SYNTAX_DICTIONARY_LOADER
+
+/*
+ *  Fill as many AIs having the longest permitted data titles as fit, up to
+ *  maxCount, then as much value data as cap and MAX_AI_VALUE_LEN permit, each
+ *  value byte being fill, giving input "^6000vvv^6001vvv..."
+ *
+ */
+static size_t outStrWorstCaseInput(char* const buf, const size_t cap, const char fill, const size_t maxCount, size_t* const count) {
+
+	size_t valTotal, n = 0, i;
+
+	assert(cap > 6);
+	*count = (cap - 1) / 6 < maxCount ? (cap - 1) / 6 : maxCount;		// "^6nnnv" at least
+	valTotal = *count * MAX_AI_VALUE_LEN < cap - 1 - *count * 5 ?
+		   *count * MAX_AI_VALUE_LEN : cap - 1 - *count * 5;
+	for (i = 0; i < *count; i++) {
+		const size_t vlen = valTotal / *count + (i < valTotal % *count ? 1 : 0);
+		buf[n++] = '^';
+		buf[n++] = '6';
+		buf[n++] = (char)('0' + i / 100);
+		buf[n++] = (char)('0' + i / 10 % 10);
+		buf[n++] = (char)('0' + i % 10);
+		memset(buf + n, fill, vlen);
+		n += vlen;
+	}
+	buf[n] = '\0';
+	return valTotal;
+
+}
+
+
+void test_api_outStrWorstCase(void) {
+
+	const char* const path = "test-syndict-worst-case.txt";
+	static char in[MAX_DATA+1];
+	char title[MAX_AI_TITLE_LEN+1];
+	gs1_encoder *ctx;
+	FILE *fp;
+	char **hri;
+	const char *out;
+	size_t valTotal, count, len;
+	int i, n;
+
+	gs1_encoder_init_opts_t opts = {
+		.struct_size		= sizeof(gs1_encoder_init_opts_t),
+		.syntaxDictionary	= path,
+	};
+
+	memset(title, 'T', MAX_AI_TITLE_LEN);
+	title[MAX_AI_TITLE_LEN] = '\0';
+
+	fp = fopen(path, "w");
+	TEST_ASSERT(fp != NULL);
+	if (!fp) return;
+	for (i = 0; i < MAX_AIS; i++)
+		fprintf(fp, "6%03d  ?  X..%d  # %s\n", i, MAX_AI_VALUE_LEN, title);
+	fclose(fp);
+
+	TEST_ASSERT((ctx = gs1_encoder_init_ex(NULL, &opts)) != NULL);
+	assert(ctx);
+	remove(path);
+
+	// getHRI: "data_title (AI) value\0" per AI
+	gs1_encoder_setIncludeDataTitlesInHRI(ctx, true);
+	valTotal = outStrWorstCaseInput(in, sizeof(in), 'A', MAX_AIS, &count);
+	TEST_ASSERT(gs1_encoder_setDataStr(ctx, in));
+	TEST_ASSERT((n = gs1_encoder_getHRI(ctx, &hri)) == (int)count);
+	for (i = 0, len = 0; i < n; i++)
+		len += strlen(hri[i]) + 1;
+	TEST_CHECK(len == count * (MAX_AI_TITLE_LEN + 4 + 5) + valTotal);
+	TEST_MSG("HRI %zu bytes", len);
+	TEST_CHECK(len <= sizeof(ctx->outStr));
+
+	// getAIdataStr: "(AI)" then every value byte escaped as "\("
+	valTotal = outStrWorstCaseInput(in, sizeof(in), '(', MAX_AIS, &count);
+	TEST_ASSERT(gs1_encoder_setDataStr(ctx, in));
+	TEST_ASSERT((out = gs1_encoder_getAIdataStr(ctx)) != NULL);
+	assert(out);
+	len = strlen(out) + 1;
+	TEST_CHECK(len == count * (4 + 2) + 2 * valTotal + 1);
+	TEST_MSG("AI data %zu bytes", len);
+	TEST_CHECK(len <= sizeof(ctx->outStr));
+
+#if MAX_DATA >= 12 + 6
+	// getScanData: UPC-A with a computed check digit and a composite component
+	// has the greatest overhead, "]E00" + 12 digits + "|]e0" + CC without "^"
+	TEST_ASSERT(gs1_encoder_setSym(ctx, gs1_encoder_sUPCA));
+	TEST_ASSERT(gs1_encoder_setAddCheckDigit(ctx, true));
+	memcpy(in, "01234567890|", 12);
+	outStrWorstCaseInput(in + 12, sizeof(in) - 12, 'A', MAX_AIS - 1, &count);	// The CC separator takes an aiData slot
+	TEST_ASSERT(gs1_encoder_setDataStr(ctx, in));
+	TEST_ASSERT((out = gs1_encoder_getScanData(ctx)) != NULL);
+	assert(out);
+	len = strlen(out);
+	TEST_CHECK(len == strlen(in) + 7);
+	TEST_MSG("Scan data %zu bytes for %zu input", len, strlen(in));
+	TEST_CHECK(len < sizeof(ctx->outStr));
+#endif
+
+	gs1_encoder_free(ctx);
+
+}
+
+#endif
 
 
 #if !defined(EXCLUDE_SYNTAX_DICTIONARY_LOADER) && !defined(EXCLUDE_EMBEDDED_AI_TABLE)

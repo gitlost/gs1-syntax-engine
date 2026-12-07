@@ -19,9 +19,7 @@
  */
 
 #include <assert.h>
-#include <stdbool.h>
 #include <stdint.h>
-#include <stdlib.h>
 #include <stdio.h>
 #include <string.h>
 
@@ -34,7 +32,7 @@ int LLVMFuzzerTestOneInput(const uint8_t* const buf, size_t len) {
 
 	char in[MAX_DATA+50];
 	char pristine[MAX_DATA+50];
-	char out1[MAX_DATA+50];
+	char out1[SIZEOF_FIELD(struct gs1_encoder, outStr)];
 	char copybuf[256];
 	const char *out;
 	char **hri;

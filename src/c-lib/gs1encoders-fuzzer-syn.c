@@ -29,15 +29,12 @@
 #define _POSIX_C_SOURCE 200809L	// For fmemopen(), which the library itself does not use
 
 #include <assert.h>
-#include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
-#include <stdlib.h>
 #include <string.h>
 
 #include "gs1encoders.h"
 #include "enc-private.h"
-#include "ai.h"
 #include "dl.h"
 #include "syn.h"
 
@@ -108,39 +105,45 @@ int LLVMFuzzerTestOneInput(const uint8_t* const buf, size_t len) {
 	 *  never produce entries that violate these contracts.
 	 *
 	 */
-	for (e = ctx->aiTable; *e->ai; e++) {
+	for (e = ctx->aiTable; *e->aiFirst; e++) {
 
 		int p;
 
 		if (e->ailen < MIN_AI_LEN || e->ailen > MAX_AI_LEN) {
-			fprintf(stderr, "\nailen=%d out of range for AI '%s'\n", e->ailen, e->ai);
+			fprintf(stderr, "\nailen=%d out of range for AI '%.*s'\n", e->ailen, MAX_AI_LEN, e->aiFirst);
 			__builtin_trap();
 		}
 
-		if (strlen(e->ai) != e->ailen) {
-			fprintf(stderr, "\nstrlen(ai)=%zu != ailen=%d for AI '%s'\n",
-				strlen(e->ai), e->ailen, e->ai);
+		if (e->aiLastDigit < e->aiFirst[e->ailen - 1] || e->aiLastDigit > '9') {
+			fprintf(stderr, "\nRange ends at '%c' for AI '%.*s'\n",
+				e->aiLastDigit, e->ailen, e->aiFirst);
 			__builtin_trap();
 		}
 
-		for (p = 0; p < MAX_PARTS && e->parts[p].cset != cset_none; p++) {
+		if (!gs1_allDigits((const uint8_t*)e->aiFirst, e->ailen)) {
+			fprintf(stderr, "\nNon-digit within ailen=%d for AI '%.*s'\n",
+				e->ailen, e->ailen, e->aiFirst);
+			__builtin_trap();
+		}
 
-			if (e->parts[p].min > e->parts[p].max) {
-				fprintf(stderr, "\nmin=%d > max=%d in part %d of AI '%s'\n",
-					e->parts[p].min, e->parts[p].max, p, e->ai);
+		for (p = 0; p < MAX_SPEC_COMPONENTS && e->spec[p].cset != cset_none; p++) {
+
+			if (e->spec[p].min > e->spec[p].max) {
+				fprintf(stderr, "\nmin=%d > max=%d in component %d of AI '%.*s'\n",
+					e->spec[p].min, e->spec[p].max, p, e->ailen, e->aiFirst);
 				__builtin_trap();
 			}
 
-			if (e->parts[p].cset > cset_Z) {
-				fprintf(stderr, "\ncset=%d invalid in part %d of AI '%s'\n",
-					e->parts[p].cset, p, e->ai);
+			if (e->spec[p].cset > cset_Z) {
+				fprintf(stderr, "\ncset=%d invalid in component %d of AI '%.*s'\n",
+					e->spec[p].cset, p, e->ailen, e->aiFirst);
 				__builtin_trap();
 			}
 
 		}
 
-		if (p >= MAX_PARTS) {
-			fprintf(stderr, "\n%d parts exceeds MAX_PARTS for AI '%s'\n", p, e->ai);
+		if (p >= MAX_SPEC_COMPONENTS) {
+			fprintf(stderr, "\n%d components exceed MAX_SPEC_COMPONENTS for AI '%.*s'\n", p, e->ailen, e->aiFirst);
 			__builtin_trap();
 		}
 
@@ -161,7 +164,8 @@ int LLVMFuzzerTestOneInput(const uint8_t* const buf, size_t len) {
 	/*
 	 *  Build data strings from the table's own AIs so their lengths, linters
 	 *  and attributes are exercised. Digits satisfy every CSET structurally.
-	 *  Two passes: minimum component lengths, then maximum lengths so that,
+	 *  Two passes: the first AI of each range with minimum component lengths,
+	 *  then its last AI with maximum lengths so that,
 	 *  combined with long data titles from a hostile dictionary, the output
 	 *  builders (e.g. HRI) are driven toward their buffer limits.
 	 *
@@ -175,20 +179,22 @@ int LLVMFuzzerTestOneInput(const uint8_t* const buf, size_t len) {
 			size_t n = 0;
 			int count = 0;
 
-			for (e = ctx->aiTable; *e->ai && count < MAX_AIS; e++, count++) {
+			for (e = ctx->aiTable; *e->aiFirst && count < MAX_AIS; e++, count++) {
 
-				char piece[2 + MAX_AI_LEN + MAX_PARTS*UINT8_MAX + 1];	// aiComponent.max is uint8_t
+				char piece[2 + MAX_AI_LEN + MAX_SPEC_COMPONENTS*UINT8_MAX + 1];	// aiComponent.max is uint8_t
 				size_t pn = 0;
 				int p;
 
 				piece[pn++] = '(';
-				memcpy(piece + pn, e->ai, e->ailen);
+				memcpy(piece + pn, e->aiFirst, e->ailen);
 				pn += e->ailen;
+				if (maxfill)
+					piece[pn - 1] = e->aiLastDigit;	// Last AI of the range
 				piece[pn++] = ')';
 
-				for (p = 0; p < MAX_PARTS && e->parts[p].cset != cset_none; p++) {
-					int L = maxfill ? e->parts[p].max
-							: (e->parts[p].min ? e->parts[p].min : 1);
+				for (p = 0; p < MAX_SPEC_COMPONENTS && e->spec[p].cset != cset_none; p++) {
+					int L = maxfill ? e->spec[p].max
+							: (e->spec[p].min ? e->spec[p].min : 1);
 					while (L-- > 0)
 						piece[pn++] = '1';
 				}

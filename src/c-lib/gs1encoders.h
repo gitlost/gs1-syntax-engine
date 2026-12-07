@@ -271,7 +271,13 @@ GS1_ENCODERS_API char* gs1_encoder_getVersion(void);
  * fragmentation on systems with a poor memory allocator or a restricted
  * working set size.
  *
- * This function returns the minimum size required for such a buffer.
+ * This function returns the minimum size required for such a buffer, which
+ * must also be aligned suitably for any object, as storage from malloc() is.
+ *
+ * When such a buffer is provided and the embedded AI table is used, the
+ * library makes no heap allocations at all, neither during initialisation nor
+ * afterwards. Loading a Syntax Dictionary file allocates storage for the
+ * loaded table, which gs1_encoder_free() releases.
  *
  * Example of a user of the library allocating its own heap storage:
  *
@@ -290,13 +296,16 @@ GS1_ENCODERS_API char* gs1_encoder_getVersion(void);
  * time:
  *
  * \code{.c}
- * static uint8_t prealloc[65536];  // Ensure that this is big enough
+ * static union {                     // Big enough, and aligned as malloc() would be
+ * 	unsigned char bytes[65536];
+ * 	long double ld; long long ll; void *p; void (*fp)(void);
+ * } prealloc;
  * ...
  * void myFunc(void) {
  * 	gs1_encoder *ctx;
  * 	size_t mem = gs1_encoder_instanceSize();
- * 	assert(sizeof(prealloc) <= mem);
- * 	ctx = gs1_encoder_init_ex((void *)prealloc, NULL);
+ * 	assert(sizeof(prealloc.bytes) >= mem);
+ * 	ctx = gs1_encoder_init_ex(&prealloc, NULL);
  * 	...
  * }
  * \endcode
@@ -310,7 +319,7 @@ GS1_ENCODERS_API size_t gs1_encoder_instanceSize(void);
  * @brief Get the maximum size of the input data buffer for barcode message content.
  *
  * This is an implementation limit that may be lowered for systems with limited
- * memory by rebuilding the library.
+ * memory by rebuilding the library with `GS1_ENCODERS_MAX_DATA` defined.
  *
  * \note
  * In practise each barcode symbology has its own data capacity that may be
@@ -340,8 +349,9 @@ GS1_ENCODERS_API int gs1_encoder_getMaxDataStrLength(void);
  *
  * If a pointer to a storage buffer is provided then this will be used instead,
  * however this buffer must be sufficient for the needs of the instance as
- * returned by gs1_encoder_instanceSize() and this buffer should not be reused
- * or freed until gs1_encoder_free() is called.
+ * returned by gs1_encoder_instanceSize(), aligned suitably for any object as
+ * storage from malloc() is, and this buffer should not be reused or freed
+ * until gs1_encoder_free() is called.
  *
  * @see gs1_encoder_init_ex()
  * @see gs1_encoder_instanceSize()
@@ -403,6 +413,11 @@ GS1_ENCODERS_API GS1_ENCODERS_DEPRECATED gs1_encoder* gs1_encoder_init(void *mem
  *
  * @note If opts is provided, `opts->struct_size` must be initialised to
  * `sizeof(gs1_encoder_init_opts_t)`
+ *
+ * @note If mem is provided then it must be aligned suitably for any object, as
+ * storage from malloc() is. If the embedded AI table is also used then the
+ * library makes no heap allocations, neither during initialisation nor
+ * afterwards. See gs1_encoder_instanceSize().
  *
  * @see gs1_encoder_init()
  * @see gs1_encoder_instanceSize()

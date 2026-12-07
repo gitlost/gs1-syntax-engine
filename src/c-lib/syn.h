@@ -23,8 +23,6 @@
 
 #ifndef EXCLUDE_SYNTAX_DICTIONARY_LOADER
 
-#include <stdbool.h>
-#include <stdint.h>
 #include <stdio.h>
 
 #include "gs1encoders.h"
@@ -44,7 +42,8 @@ void gs1_freeSyntaxDictionaryEntries(const gs1_encoder *ctx, struct aiEntry *sd)
 void test_syn_parseSyntaxDictionaryEntry(void);
 void test_syn_attrTemplateForm(void);
 void test_syn_allocFailures(void);
-void test_syn_capacityOverflow(void);
+void test_syn_loadGrowth(void);
+void test_syn_sharedSpecs(void);
 void test_syn_cannotReadFile(void);
 void test_syn_strdupFailures(void);
 void test_syn_lineTooLong(void);

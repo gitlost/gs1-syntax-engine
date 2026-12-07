@@ -20,8 +20,9 @@
 
 #include <assert.h>
 #include <stdbool.h>
+#include <stddef.h>
 #include <stdint.h>
-#include <stdlib.h>
+#include <stdlib.h>					// IWYU pragma: keep
 #include <stdio.h>
 #include <string.h>
 
@@ -90,14 +91,17 @@ static bool populateAIlengthByPrefix(gs1_encoder* const ctx) {
 
 	memset(ctx->aiLengthByPrefix, 0, sizeof(ctx->aiLengthByPrefix));
 
-	for (e = ctx->aiTable; *e->ai; e++) {
-		uint8_t prefix = (uint8_t)((e->ai[0] - '0') * 10 + (e->ai[1] - '0'));
-		uint8_t length = e->ailen;
-		if (ctx->aiLengthByPrefix[prefix] != 0 && ctx->aiLengthByPrefix[prefix] != length) {
-			SET_ERR_V(AI_TABLE_BROKEN_PREFIXES_DIFFER_IN_LENGTH, e->ai[0], e->ai[1]);
-			return false;
+	for (e = ctx->aiTable; *e->aiFirst; e++) {
+		const uint8_t first = (uint8_t)((e->aiFirst[0] - '0') * 10 + (e->aiFirst[1] - '0'));
+		const uint8_t last = e->ailen == 2 ? (uint8_t)(first + (e->aiLastDigit - e->aiFirst[1])) : first;	// A two-digit range spans prefixes
+		uint8_t prefix;
+		for (prefix = first; prefix <= last; prefix++) {
+			if (ctx->aiLengthByPrefix[prefix] != 0 && ctx->aiLengthByPrefix[prefix] != e->ailen) {
+				SET_ERR_V(AI_TABLE_BROKEN_PREFIXES_DIFFER_IN_LENGTH, e->aiFirst[0], (char)('0' + prefix % 10));
+				return false;
+			}
+			ctx->aiLengthByPrefix[prefix] = e->ailen;
 		}
-		ctx->aiLengthByPrefix[prefix] = length;
 	}
 
 	return true;
@@ -121,11 +125,13 @@ redo:
 	 *  Clear the current AI table
 	 *
 	 */
-	if (ctx->aiTable && ctx->aiTableIsDynamic) {
+	if (ctx->aiTableOwned) {
 #ifndef EXCLUDE_SYNTAX_DICTIONARY_LOADER
-		gs1_freeSyntaxDictionaryEntries(ctx, ctx->aiTable);
+		gs1_freeSyntaxDictionaryEntries(ctx, ctx->aiTableOwned);
 #endif
-		GS1_ENCODERS_FREE(ctx->aiTable);
+		GS1_ENCODERS_FREE(ctx->aiTableOwned);
+		ctx->aiTableOwned = NULL;
+		ctx->aiTable = NULL;
 	}
 
 	/*
@@ -133,44 +139,60 @@ redo:
 	 *  structures with information extracted from the AI table.
 	 *
 	 */
-	if (!aiTable) {
+	if (aiTable) {
+		ctx->aiTable = aiTable;
+		ctx->aiTableOwned = aiTable;
+	} else {
 #ifndef EXCLUDE_EMBEDDED_AI_TABLE
-		aiTable = embedded_ai_table;
+		ctx->aiTable = embedded_ai_table;
 #else
 		strcpy(ctx->errMsg, "Embedded AI table is not available");
 		return false;
 #endif
 	}
 
-	ctx->aiTable = aiTable;
-#ifndef EXCLUDE_EMBEDDED_AI_TABLE
-	ctx->aiTableIsDynamic = (aiTable != embedded_ai_table);
-#else
-	ctx->aiTableIsDynamic = true;
-#endif
-
 	ctx->aiTableEntries = 0;
-	for (e = ctx->aiTable; *e->ai; e++)
+	for (e = ctx->aiTable; *e->aiFirst; e++)
 		ctx->aiTableEntries++;
 
 	if (!populateAIlengthByPrefix(ctx))
 		goto fail;
 
+#ifndef EXCLUDE_EMBEDDED_AI_TABLE
+	if (ctx->aiTable == embedded_ai_table) {	// Its DL key-qualifier list is precomputed, so needs no heap
+		ctx->dlKeyQualifiers = embedded_dl_key_qualifiers;
+		ctx->numDLkeyQualifiers = (int)SIZEOF_ARRAY(embedded_dl_key_qualifiers);
+		return true;
+	}
+#endif
+
+#ifndef EXCLUDE_SYNTAX_DICTIONARY_LOADER
 	if (!gs1_populateDLkeyQualifiers(ctx))
 		goto fail;
+#endif
 
 	return true;
 
 fail:
 
 #ifndef EXCLUDE_EMBEDDED_AI_TABLE
-	if (aiTable != embedded_ai_table) {
-		aiTable = embedded_ai_table;
+	if (aiTable) {
+		aiTable = NULL;
 		goto redo;
 	}
 #endif
 
+	// LCOV_EXCL_START: only reachable under EXCLUDE_EMBEDDED_AI_TABLE, since the embedded table cannot fail
+	if (ctx->aiTableOwned) {		// Ownership was taken above, so release it
+#ifndef EXCLUDE_SYNTAX_DICTIONARY_LOADER
+		gs1_freeSyntaxDictionaryEntries(ctx, ctx->aiTableOwned);
+#endif
+		GS1_ENCODERS_FREE(ctx->aiTableOwned);
+		ctx->aiTableOwned = NULL;
+	}
+	ctx->aiTable = NULL;
 	return false;
+	// LCOV_EXCL_STOP
 
 }
 
@@ -216,13 +238,28 @@ static __ATTR_PURE size_t derived_length_ai23(const char* const value) {
 	return (value[0] >= '0' && value[0] <= '9') ? (size_t)((value[0] - '0') * 2 + 2) : 0;
 }
 
-static size_t (* const aiDerivedLengths[100])(const char* const value) = {
-	[23] = derived_length_ai23,
+typedef size_t (*derived_length_t)(const char* value);
+
+// Two-digit AI prefixes whose values have a derived length; few, so searched linearly
+static const struct {
+	uint8_t prefix;
+	derived_length_t fn;
+} aiDerivedLengths[] = {
+	{ 23, derived_length_ai23 },
 };
 
-__ATTR_PURE bool gs1_aiPrefixHasDerivedLength(const char* const ai) {
+static __ATTR_PURE derived_length_t aiDerivedLengthFn(const char* const ai) {
+	const uint8_t prefix = (uint8_t)((ai[0] - '0') * 10 + (ai[1] - '0'));
+	size_t i;
 	assert(ai[0] >= '0' && ai[0] <= '9' && ai[1] >= '0' && ai[1] <= '9');
-	return aiDerivedLengths[(ai[0] - '0') * 10 + (ai[1] - '0')] != NULL;	// NULL: no derived length function
+	for (i = 0; i < SIZEOF_ARRAY(aiDerivedLengths); i++)
+		if (aiDerivedLengths[i].prefix == prefix)
+			return aiDerivedLengths[i].fn;
+	return NULL;
+}
+
+__ATTR_PURE bool gs1_aiPrefixHasDerivedLength(const char* const ai) {
+	return aiDerivedLengthFn(ai) != NULL;
 }
 
 
@@ -231,16 +268,20 @@ __ATTR_PURE bool gs1_aiPrefixHasDerivedLength(const char* const ai) {
  * to be "vivified" if PermitUnknownAIs is enabled
  *
  */
+static const struct aiComponent spec_unknownVL[] = { COMP( X,1,MAX_AI_VALUE_LEN,MAN,_,_,_ ), SPEC_END };
+static const struct aiComponent spec_unknown13[] = { COMP( X,13,13,MAN,_,_,_ ), SPEC_END };
+static const struct aiComponent spec_unknown6[]  = { COMP( X,6,6,MAN,_,_,_ ), SPEC_END };
+
 static const struct aiEntry unknownAI =
-	AI_ENTRY( ""    , DO_FNC1, XX_DATA_ATTR, X,1,MAX_AI_VALUE_LEN,MAN,_,_,_,  __, __, __, __, "", "UNKNOWN" );
+	AI_ENTRY( ""    , '\0', DO_FNC1, XX_DATA_ATTR, spec_unknownVL, "", "UNKNOWN" );
 static const struct aiEntry unknownAI3 =
-	AI_ENTRY( "XXX" , DO_FNC1, XX_DATA_ATTR, X,1,MAX_AI_VALUE_LEN,MAN,_,_,_,  __, __, __, __, "", "UNKNOWN" );
+	AI_ENTRY( "XXX" , 'X', DO_FNC1, XX_DATA_ATTR, spec_unknownVL, "", "UNKNOWN" );
 static const struct aiEntry unknownAI4 =
-	AI_ENTRY( "XXXX", DO_FNC1, XX_DATA_ATTR, X,1,MAX_AI_VALUE_LEN,MAN,_,_,_,  __, __, __, __, "", "UNKNOWN" );
+	AI_ENTRY( "XXXX", 'X', DO_FNC1, XX_DATA_ATTR, spec_unknownVL, "", "UNKNOWN" );
 static const struct aiEntry unknownAI3fixed13 =
-	AI_ENTRY( "XXX" , NO_FNC1, XX_DATA_ATTR, X,13,13,MAN,_,_,_, __, __, __, __, "", "UNKNOWN" );
+	AI_ENTRY( "XXX" , 'X', NO_FNC1, XX_DATA_ATTR, spec_unknown13, "", "UNKNOWN" );
 static const struct aiEntry unknownAI4fixed6 =
-	AI_ENTRY( "XXXX", NO_FNC1, XX_DATA_ATTR, X,6,6,MAN,_,_,_,   __, __, __, __, "", "UNKNOWN" );
+	AI_ENTRY( "XXXX", 'X', NO_FNC1, XX_DATA_ATTR, spec_unknown6,  "", "UNKNOWN" );
 
 
 /*
@@ -261,18 +302,29 @@ static inline __ATTR_PURE int compareAItableAIEntryPrefix(const void* const need
 	const struct aiEntry* entries = (const struct aiEntry*)haystack;
 	const struct aiEntry* entry = &entries[index];
 
-	return strncmp(entry->ai, lookupKey->ai, entry->ailen);	// Look for matches against the prefix of needle
+	const size_t last = (size_t)entry->ailen - 1;
+	const int cmp = strncmp(entry->aiFirst, lookupKey->ai, last);	// Look for matches against the prefix of needle
+	unsigned char c;
+
+	if (cmp != 0)
+		return cmp;
+
+	c = (unsigned char)lookupKey->ai[last];			// Needle has the preceding digits, so this is at most its NUL
+	if (c < (unsigned char)entry->aiFirst[last])
+		return 1;
+	if (c > (unsigned char)entry->aiLastDigit)
+		return -1;
+	return 0;							// Final digit is within the range
 }
 
 static inline __ATTR_PURE bool validateAItableAIEntryMatch(const void* const needle, const void* const haystack, const size_t index) {
 	const struct aiTableLookupKey *lookupKey = (const struct aiTableLookupKey *)needle;
 	const struct aiEntry *entries = (const struct aiEntry*)haystack;
-	const char *ai = entries[index].ai;
 	const size_t ailen = entries[index].ailen;
 
 	return lookupKey->ailen == 0 ||			// Prefix of variable-length needle matched an entry
 	       lookupKey->ailen == ailen ||		// Fixed-length needle exactly matched an entry
-	       strncmp(lookupKey->ai, ai, ailen) != 0;	// Fixed-length needle is not a prefix of some longer AI
+	       compareAItableAIEntryPrefix(needle, haystack, index) != 0;	// Fixed-length needle is not a prefix of some longer AI
 }
 
 __ATTR_PURE const struct aiEntry* gs1_lookupAIentry(const gs1_encoder* const ctx, const char *ai, size_t ailen) {
@@ -415,7 +467,7 @@ static inline __ATTR_PURE bool validateAIdataTemplate(const void* const needle, 
  *  Comparing only the left operand's ailen is a consistent ordering because
  *  AIs are prefix-free: no AI is a prefix of another, including vivified
  *  unknown AIs whose length is fixed by their two-digit prefix. A prefix pair
- *  of differing lengths would make this asymmetric and break qsort.
+ *  of differing lengths would make this asymmetric and break the sort.
  *
  */
 static inline __ATTR_PURE int compareAIPointers(const void* const a, const void* const b) {
@@ -496,7 +548,7 @@ void gs1_sortAIs(gs1_encoder* const ctx) {
 
 	ctx->numSortedAIs = j;
 
-	qsort(ctx->sortedAIs, (size_t)ctx->numSortedAIs, sizeof(struct aiValue *), compareAIPointers);
+	gs1_insertionSort(ctx->sortedAIs, (size_t)ctx->numSortedAIs, sizeof(ctx->sortedAIs[0]), compareAIPointers);
 
 }
 
@@ -507,7 +559,7 @@ void gs1_sortAIs(gs1_encoder* const ctx) {
  */
 static size_t validate_ai_val(gs1_encoder* const ctx, const char* const ai, const struct aiEntry* const entry, const char* const start, const char* const end) {
 
-	const struct aiComponent *part;
+	const struct aiComponent *comp;
 	const char *p = start, *r = end;
 
 	assert(ctx);
@@ -523,21 +575,21 @@ static size_t validate_ai_val(gs1_encoder* const ctx, const char* const ai, cons
 		return 0;
 	}
 
-	for (part = entry->parts; part->cset; part++) {
+	for (comp = entry->spec; comp->cset; comp++) {
 
 		gs1_linter_t cset_linter;
 		const gs1_linter_t *l;
 		size_t complen = (size_t)(r-p);		// Until given FNC1 or end...
 
-		if (part->max < r-p)
-			complen = part->max;		// ... reduced to max length of component
+		if (comp->max < r-p)
+			complen = comp->max;		// ... reduced to max length of component
 
 		DEBUG_PRINT("    Validating component: %.*s\n", (int)complen, p);
 
-		if (part->opt == OPT && complen == 0)	// Nothing to be done for an empty optional component
+		if (comp->opt == OPT && complen == 0)	// Nothing to be done for an empty optional component
 			continue;
 
-		if (complen < part->min) {
+		if (complen < comp->min) {
 			SET_ERR_V(AI_DATA_HAS_INCORRECT_LENGTH, (int)entry->ailen, ai);
 			return 0;
 		}
@@ -547,7 +599,7 @@ static size_t validate_ai_val(gs1_encoder* const ctx, const char* const ai, cons
 		 *  the component
 		 *
 		 */
-		switch (part->cset) {
+		switch (comp->cset) {
 			case cset_N: cset_linter = gs1_lint_csetnumeric; break;
 			case cset_X: cset_linter = gs1_lint_cset82; break;
 			case cset_Y: cset_linter = gs1_lint_cset39; break;
@@ -583,7 +635,7 @@ static size_t validate_ai_val(gs1_encoder* const ctx, const char* const ai, cons
 
 				return 0;
 			}
-			l = (l == &cset_linter) ? &(part->linters[0]) : l+1;
+			l = (l == &cset_linter) ? &(comp->linters[0]) : l+1;
 
 		} while (*l);
 
@@ -601,15 +653,15 @@ static size_t validate_ai_val(gs1_encoder* const ctx, const char* const ai, cons
  *
  */
 static inline __ATTR_PURE size_t aiEntryMinLength(const struct aiEntry* const entry) {
-	const struct aiComponent *part;
+	const struct aiComponent *comp;
 	size_t l;
-	for (part = entry->parts, l = 0; part->cset; l+= (part->opt == MAN ? part->min : 0), part++);
+	for (comp = entry->spec, l = 0; comp->cset; l+= (comp->opt == MAN ? comp->min : 0), comp++);
 	return l;
 }
 static inline __ATTR_PURE size_t aiEntryMaxLength(const struct aiEntry* const entry) {
-	const struct aiComponent *part;
+	const struct aiComponent *comp;
 	size_t l;
-	for (part = entry->parts, l = 0; part->cset; l+= part->max, part++);
+	for (comp = entry->spec, l = 0; comp->cset; l+= comp->max, comp++);
 	return l;
 }
 
@@ -766,18 +818,19 @@ fail:
 
 
 // Value length the parser consumes for a NO_FNC1 AI: derived from the value
-// where the AI has a derived length (e.g. retired AI 23), else sum of part max.
+// where the AI has a derived length (e.g. retired AI 23), else sum of component maxima.
 static __ATTR_PURE size_t aiPredefinedLength(const struct aiEntry *const entry,
-					     const char *const value) {
+					     const char *const ai, const char *const value) {
 
-	const struct aiComponent *part;
+	const derived_length_t derived = entry->ailen == 2 ? aiDerivedLengthFn(ai) : NULL;	// The AI itself, since a two-digit range spans prefixes
+	const struct aiComponent *comp;
 	size_t total = 0;
 
-	if (entry->ailen == 2 && gs1_aiPrefixHasDerivedLength(entry->ai))
-		return aiDerivedLengths[(entry->ai[0] - '0') * 10 + (entry->ai[1] - '0')](value);
+	if (derived)
+		return derived(value);
 
-	for (part = entry->parts; part->cset; part++)
-		total += part->max;
+	for (comp = entry->spec; comp->cset; comp++)
+		total += comp->max;
 	return total;
 
 }
@@ -843,7 +896,7 @@ bool gs1_processAIdata(gs1_encoder* const ctx, const char* const dataStr, const 
 
 		// ...or to the predefined-length boundary if no FNC1 is expected
 		if (entry->fnc1 == NO_FNC1) {
-			const char *l = p + aiPredefinedLength(entry, p);
+			const char *l = p + aiPredefinedLength(entry, ai, p);
 			if (l < r)
 				r = l;
 		}
@@ -1111,16 +1164,24 @@ void gs1_loadValidationTable(gs1_encoder* const ctx) {
 #include "unittest.h"
 
 
+// Whether an entry's range includes the given AI
+static bool entryHasAI(const struct aiEntry* const entry, const char* const ai) {
+	const size_t last = (size_t)entry->ailen - 1;
+	return entry->ailen == strlen(ai) && memcmp(entry->aiFirst, ai, last) == 0 &&
+	       ai[last] >= entry->aiFirst[last] && ai[last] <= entry->aiLastDigit;
+}
+
+
 void test_ai_lookupAIentry(void) {
 
 	gs1_encoder* ctx;
 	TEST_ASSERT((ctx = gs1_encoder_unit_test_init()) != NULL);
 	assert(ctx);
 
-	TEST_CHECK(strcmp(gs1_lookupAIentry(ctx, "01",     2)->ai, "01") == 0);		// Exact lookup, data following
-	TEST_CHECK(strcmp(gs1_lookupAIentry(ctx, "011234", 2)->ai, "01") == 0);		// Exact lookup, data following
-	TEST_CHECK(strcmp(gs1_lookupAIentry(ctx, "011234", 0)->ai, "01") == 0);		// Prefix lookup, data following
-	TEST_CHECK(strcmp(gs1_lookupAIentry(ctx, "8012",   0)->ai, "8012") == 0);	// Prefix lookup, data following
+	TEST_CHECK(entryHasAI(gs1_lookupAIentry(ctx, "01",     2), "01"));		// Exact lookup, data following
+	TEST_CHECK(entryHasAI(gs1_lookupAIentry(ctx, "011234", 2), "01"));		// Exact lookup, data following
+	TEST_CHECK(entryHasAI(gs1_lookupAIentry(ctx, "011234", 0), "01"));		// Prefix lookup, data following
+	TEST_CHECK(entryHasAI(gs1_lookupAIentry(ctx, "8012",   0), "8012"));	// Prefix lookup, data following
 
 	TEST_CHECK(gs1_lookupAIentry(ctx, "2345XX", 4) == NULL);			// No such AI (2345)
 	TEST_CHECK(gs1_lookupAIentry(ctx, "234XXX", 3) == NULL);			// No such AI (234)
@@ -1129,11 +1190,11 @@ void test_ai_lookupAIentry(void) {
 	TEST_CHECK(gs1_lookupAIentry(ctx, "XXXXXX", 0) == NULL);			// No matching prefix
 	TEST_CHECK(gs1_lookupAIentry(ctx, "234567", 0) == NULL);			// No matching prefix
 
-	TEST_CHECK(strcmp(gs1_lookupAIentry(ctx, "235XXX", 0)->ai, "235") == 0);	// Matching prefix
+	TEST_CHECK(entryHasAI(gs1_lookupAIentry(ctx, "235XXX", 0), "235"));	// Matching prefix
 	TEST_CHECK(gs1_lookupAIentry(ctx, "235XXX", 2) == NULL);			// No such AI (23), even though data starts 235
 	TEST_CHECK(gs1_lookupAIentry(ctx, "235XXX", 1) == NULL);			// No such AI (2), even though data starts 235
 
-	TEST_CHECK(strcmp(gs1_lookupAIentry(ctx, "37123", 2)->ai, "37") == 0);		// Exact lookup
+	TEST_CHECK(entryHasAI(gs1_lookupAIentry(ctx, "37123", 2), "37"));		// Exact lookup
 	TEST_CHECK(gs1_lookupAIentry(ctx, "37123", 3) == NULL);				// No such AI (371), even though there is AI (37)
 	TEST_CHECK(gs1_lookupAIentry(ctx, "37123", 1) == NULL);				// No such AI (3), even though there is AI (37)
 
@@ -1177,11 +1238,107 @@ static void do_test_existsInAIdata(gs1_encoder* const ctx, const char* const fil
 
 	if (expect != NULL) {
 		TEST_ASSERT(match != NULL);
-		TEST_CHECK(strcmp(match->aiEntry->ai, expect) == 0);
-		TEST_MSG("Expected to match '%s' but got '%s'", expect, match->aiEntry->ai);
+		TEST_CHECK(match->ailen == strlen(expect) && memcmp(match->ai, expect, match->ailen) == 0);
+		TEST_MSG("Expected to match '%s' but got '%.*s'", expect, (int)match->ailen, match->ai);
 	}
 
 }
+
+void test_ai_rangedAIs(void) {
+
+	static const struct {
+		const char *ai;
+		size_t ailen;
+		const char *title;		// NULL if unknown
+	} lookups[] = {
+		{ "3100",       4, "NET WEIGHT (kg)" },	// First AI of range
+		{ "3103",       4, "NET WEIGHT (kg)" },
+		{ "3105",       4, "NET WEIGHT (kg)" },	// Last AI of range
+		{ "3106",       4, NULL              },	// Beyond the range
+		{ "3105123456", 0, "NET WEIGHT (kg)" },	// Prefix lookup
+		{ "3106123456", 0, NULL              },
+		{ "3110",       4, "LENGTH (m)"      },	// First AI of next range
+		{ "3943",       4, "PRCNT OFF"       },
+		{ "3944",       4, NULL              },
+		{ "91",         2, "INTERNAL"        },
+		{ "99",         2, "INTERNAL"        },
+	};
+	gs1_encoder* ctx;
+	const struct aiEntry *entry;
+	char **hri;
+	size_t i;
+
+	TEST_ASSERT((ctx = gs1_encoder_unit_test_init()) != NULL);
+	assert(ctx);
+
+	for (i = 0; i < SIZEOF_ARRAY(lookups); i++) {
+		TEST_CASE(lookups[i].ai);
+		entry = gs1_lookupAIentry(ctx, lookups[i].ai, lookups[i].ailen);
+		if (!lookups[i].title) {
+			TEST_CHECK(entry == NULL);
+			continue;
+		}
+		TEST_ASSERT(entry != NULL);
+		assert(entry);
+		TEST_CHECK(entry->ailen == (lookups[i].ailen != 0 ? lookups[i].ailen : 4));
+		TEST_CHECK(strcmp(entry->title, lookups[i].title) == 0);
+	}
+	TEST_CASE("Processing");
+
+	gs1_encoder_setPermitUnknownAIs(ctx, true);
+	TEST_CHECK((entry = gs1_lookupAIentry(ctx, "3106", 4)) != NULL && strcmp(entry->title, "UNKNOWN") == 0);
+	gs1_encoder_setPermitUnknownAIs(ctx, false);
+
+	// AI data, HRI and attributes for an AI within a range
+	TEST_CHECK(gs1_encoder_setAIdataStr(ctx, "(01)12312312312333(3103)000195"));
+	TEST_CHECK(strcmp(gs1_encoder_getDataStr(ctx), "^01123123123123333103000195") == 0);
+	gs1_encoder_setIncludeDataTitlesInHRI(ctx, true);
+	TEST_ASSERT(gs1_encoder_getHRI(ctx, &hri) == 2);
+	TEST_CHECK(strcmp(hri[1], "NET WEIGHT (kg) (3103) 000195") == 0);
+	gs1_encoder_setIncludeDataTitlesInHRI(ctx, false);
+	TEST_CHECK(!gs1_encoder_setAIdataStr(ctx, "(01)12312312312333(3101)000001(3103)000002"));
+	TEST_CHECK(ctx->err == gs1_encoder_eINVALID_AI_PAIRS);
+	TEST_CHECK(!gs1_encoder_setAIdataStr(ctx, "(3103)000195"));
+	TEST_CHECK(ctx->err == gs1_encoder_eREQUIRED_AIS_NOT_SATISFIED);
+
+	gs1_encoder_free(ctx);
+
+}
+
+
+void test_ai_sortAIs(void) {
+
+	static const char* const tests[] = {
+		"(01)12345678901231",
+		"(8020)ABC(400)PO(3103)000123(253)9501101020016(21)SER(17)251231(10)LOT(01)12345678901231(00)123456789012345675",
+		"(91)A(10)LOT(91)A(01)12345678901231(10)LOT(7003)2512312359(01)12345678901231",
+	};
+	gs1_encoder* ctx;
+	char out[256];
+	size_t i;
+	int k;
+
+	TEST_ASSERT((ctx = gs1_encoder_unit_test_init()) != NULL);
+	assert(ctx);
+
+	for (i = 0; i < SIZEOF_ARRAY(tests); i++) {
+		TEST_CASE(tests[i]);
+		ctx->numAIs = 0;
+		ctx->numSortedAIs = 0;
+		TEST_ASSERT(gs1_parseAIdata(ctx, tests[i], out, sizeof(out)-1));
+		gs1_sortAIs(ctx);
+		TEST_CHECK(ctx->numSortedAIs == ctx->numAIs);
+		for (k = 1; k < ctx->numSortedAIs; k++) {
+			const struct aiValue* const a = ctx->sortedAIs[k-1], * const b = ctx->sortedAIs[k];
+			TEST_CHECK(memcmp(a->ai, b->ai, a->ailen < b->ailen ? a->ailen : b->ailen) <= 0);
+			TEST_MSG("(%.*s) precedes (%.*s)", a->ailen, a->ai, b->ailen, b->ai);
+		}
+	}
+
+	gs1_encoder_free(ctx);
+
+}
+
 
 void test_ai_existsInAIdata(void) {
 
@@ -1308,10 +1465,10 @@ void test_ai_AItableVsPrefixLength(void) {
 	TEST_ASSERT((ctx = gs1_encoder_unit_test_init()) != NULL);
 	assert(ctx);
 
-	for (entry = ctx->aiTable; *entry->ai; entry++) {
-		TEST_CASE(entry->ai);
-		TEST_CHECK(entry->ailen == aiLengthByPrefix(ctx, entry->ai));
-		TEST_MSG("Expected %d; Got %d", aiLengthByPrefix(ctx, entry->ai), entry->ailen);
+	for (entry = ctx->aiTable; *entry->aiFirst; entry++) {
+		TEST_CASE_("%.*s", (int)entry->ailen, entry->aiFirst);
+		TEST_CHECK(entry->ailen == aiLengthByPrefix(ctx, entry->aiFirst));
+		TEST_MSG("Expected %d; Got %d", aiLengthByPrefix(ctx, entry->aiFirst), entry->ailen);
 	}
 
 	gs1_encoder_free(ctx);
@@ -1325,10 +1482,10 @@ void test_ai_AItableVsIsFNC1required(void) {
 	TEST_ASSERT((ctx = gs1_encoder_unit_test_init()) != NULL);
 	assert(ctx);
 
-	for (entry = ctx->aiTable; *entry->ai; entry++) {
-		TEST_CASE(entry->ai);
-		TEST_CHECK(entry->fnc1 == (valLengthByPrefix(entry->ai) == 0));
-		TEST_MSG("Prefix list: %d; AI table: %d", (valLengthByPrefix(entry->ai) == 0), entry->fnc1);
+	for (entry = ctx->aiTable; *entry->aiFirst; entry++) {
+		TEST_CASE_("%.*s", (int)entry->ailen, entry->aiFirst);
+		TEST_CHECK(entry->fnc1 == (valLengthByPrefix(entry->aiFirst) == 0));
+		TEST_MSG("Prefix list: %d; AI table: %d", (valLengthByPrefix(entry->aiFirst) == 0), entry->fnc1);
 	}
 
 	gs1_encoder_free(ctx);
@@ -1336,7 +1493,8 @@ void test_ai_AItableVsIsFNC1required(void) {
 }
 
 // The embedded AI table bypasses the Syntax Dictionary loader's per-entry
-// caps on value, title and attrs lengths, which bound fixed-size buffers
+// caps on value, title and attrs lengths, which bound fixed-size buffers,
+// and its check that each range ends at a digit no less than its start
 void test_ai_AItableVsLoaderCaps(void) {
 	const struct aiEntry *entry;
 
@@ -1344,19 +1502,96 @@ void test_ai_AItableVsLoaderCaps(void) {
 	TEST_ASSERT((ctx = gs1_encoder_unit_test_init()) != NULL);
 	assert(ctx);
 
-	for (entry = ctx->aiTable; *entry->ai; entry++) {
-		TEST_CASE(entry->ai);
+	for (entry = ctx->aiTable; *entry->aiFirst; entry++) {
+		TEST_CASE_("%.*s", (int)entry->ailen, entry->aiFirst);
 		TEST_CHECK(aiEntryMaxLength(entry) <= MAX_AI_VALUE_LEN);
 		TEST_MSG("Max value length %zu exceeds MAX_AI_VALUE_LEN", aiEntryMaxLength(entry));
 		TEST_CHECK(strlen(entry->title) <= MAX_AI_TITLE_LEN);
 		TEST_MSG("Title length %zu exceeds MAX_AI_TITLE_LEN", strlen(entry->title));
 		TEST_CHECK(strlen(entry->attrs) <= MAX_AI_ATTR_LEN);
 		TEST_MSG("Attrs length %zu exceeds MAX_AI_ATTR_LEN", strlen(entry->attrs));
+		TEST_CHECK(entry->aiLastDigit >= entry->aiFirst[entry->ailen - 1] && entry->aiLastDigit <= '9');
+		TEST_MSG("Range ends at '%c'", entry->aiLastDigit);
 	}
 
 	gs1_encoder_free(ctx);
 
 }
+
+
+#if !defined(EXCLUDE_SYNTAX_DICTIONARY_LOADER) && !defined(EXCLUDE_EMBEDDED_AI_TABLE)
+
+// Render superscripts in ASCII, as build-embedded-ai-table.pl does for titles
+static void asciiTitle(char *out, const char *title) {
+	for (; *title; title++) {
+		if (title[0] == '\xC2' && (title[1] == '\xB2' || title[1] == '\xB3')) {	// UTF-8 "²" or "³"
+			*out++ = '^';
+			*out++ = *++title == '\xB2' ? '2' : '3';
+			continue;
+		}
+		*out++ = *title;
+	}
+	*out = '\0';
+}
+
+// The generated embedded table and the vendored Syntax Dictionary, as loaded, agree
+void test_ai_embeddedVsLoadedTable(void) {
+	struct aiEntry *sd;
+	const struct aiEntry *e, *l;
+	char title[MAX_AI_TITLE_LEN+1];
+	int p, k;
+	FILE *fp;
+
+	gs1_encoder* ctx;
+
+	if ((fp = fopen("gs1-syntax-dictionary.txt", "r")) == NULL)
+		return;		// LCOV_EXCL_LINE: skipped when the Syntax Dictionary is not in the working directory
+	fclose(fp);
+
+	TEST_ASSERT((ctx = gs1_encoder_init_ex(NULL, NULL)) != NULL);
+	assert(ctx);
+
+	TEST_ASSERT((sd = gs1_loadSyntaxDictionary(ctx, "gs1-syntax-dictionary.txt")) != NULL);
+	assert(sd);
+
+	for (e = embedded_ai_table, l = sd; *e->aiFirst && *l->aiFirst; e++, l++) {
+		TEST_CASE_("%.*s", (int)e->ailen, e->aiFirst);
+		TEST_CHECK(e->ailen == l->ailen && memcmp(e->aiFirst, l->aiFirst, e->ailen) == 0);
+		TEST_CHECK(e->aiLastDigit == l->aiLastDigit);
+		TEST_CHECK(e->fnc1 == l->fnc1);
+		TEST_CHECK(e->dlDataAttr == l->dlDataAttr);
+		TEST_CHECK(l == sd || (l->spec == l[-1].spec) == (e->spec == e[-1].spec));	// Shares the previous entry's spec alike
+		TEST_CHECK(strcmp(e->attrs, l->attrs) == 0);
+		assert(strlen(l->title) <= MAX_AI_TITLE_LEN);
+		asciiTitle(title, l->title);
+		TEST_CHECK(strcmp(e->title, title) == 0);
+		for (p = 0; p < MAX_SPEC_COMPONENTS; p++) {
+			const struct aiComponent *ep = &e->spec[p], *lp = &l->spec[p];
+			TEST_CHECK(ep->cset == lp->cset);
+			TEST_MSG("Component %d", p);
+			if (ep->cset == cset_none || lp->cset == cset_none)
+				break;
+			TEST_CHECK(ep->min == lp->min && ep->max == lp->max && ep->opt == lp->opt);
+			TEST_MSG("Component %d", p);
+			for (k = 0; k < MAX_LINTERS; k++) {
+				TEST_CHECK(ep->linters[k] == lp->linters[k]);
+				TEST_MSG("Component %d, linter %d", p, k);
+				if (!ep->linters[k] || !lp->linters[k])
+					break;
+			}
+		}
+	}
+	TEST_CASE("Table length");
+	TEST_CHECK(*e->aiFirst == '\0' && *l->aiFirst == '\0');
+	TEST_MSG("Tables differ in length");
+
+	gs1_freeSyntaxDictionaryEntries(ctx, sd);
+	GS1_ENCODERS_FREE(sd);
+	gs1_encoder_free(ctx);
+
+}
+
+#endif
 
 
 static void do_test_parseAIdata(gs1_encoder* const ctx, const char* const file, const int line, const gs1_encoder_err_t expect_err, const char* const aiData, const char* const expect) {
@@ -1502,7 +1737,7 @@ void test_ai_parseAIdata(void) {
 		ctx->numAIs = 0;
 		ctx->numSortedAIs = 0;
 		TEST_CHECK(!gs1_parseAIdata(ctx, "(99)ABCDEFGHIJ", buf, 5));	// Output exceeds cap
-		TEST_CHECK(ctx->err == gs1_encoder_eAI_PARSE_FAILED);
+		TEST_CHECK(ctx->err == gs1_encoder_eDATA_TOO_LONG);
 		for (k = 6; k < sizeof(buf); k++)
 			if (buf[k] != '#') clobbered++;
 		TEST_CHECK(clobbered == 0);			// Nothing written past the cap
@@ -2082,6 +2317,21 @@ void test_ai_predefinedLength(void) {
 	TEST_ASSERT((ctx = gs1_encoder_init_ex(NULL, &opts)) != NULL);
 	if (ctx) {
 		TEST_CHECK( gs1_encoder_setAIdataStr(ctx, "(23)912345678901(10)A"));	// 12 chars matches sum(max)
+		gs1_encoder_free(ctx);
+	}
+
+	// Range spanning (23): only (23) itself has the derived length
+	fp = fopen(path, "wb");
+	TEST_ASSERT(fp != NULL);
+	if (!fp) return;
+	fputs("10  X..20  # BATCH\n23-24  *  N..20  # APP\n", fp);
+	fclose(fp);
+	TEST_ASSERT((ctx = gs1_encoder_init_ex(NULL, &opts)) != NULL);
+	if (ctx) {
+		TEST_CHECK(gs1_encoder_setDataStr(ctx, "^23123110A"));			// n=1, formula=4
+		TEST_CHECK(strcmp(gs1_encoder_getAIdataStr(ctx), "(23)1231(10)A") == 0);
+		TEST_CHECK(gs1_encoder_setDataStr(ctx, "^241234567890123456789010A"));	// sum(max)=20
+		TEST_CHECK(strcmp(gs1_encoder_getAIdataStr(ctx), "(24)12345678901234567890(10)A") == 0);
 		gs1_encoder_free(ctx);
 	}
 

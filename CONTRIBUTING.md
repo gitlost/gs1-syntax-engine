@@ -109,6 +109,8 @@ allocating new memory.
 **Heap allocation**:
 
 - Don't heap allocate after init is complete.
+- Don't heap allocate at all when the caller provides the context storage and
+  the embedded AI table is used; `test_api_initNoHeap` enforces this.
 - Always use the allocation macros, never direct `malloc`/`calloc`/`realloc`/`free`:
 
 | Macro                  | Wraps     |
@@ -132,7 +134,12 @@ custom heap management example.
   an `assert()` tying the runtime length to the bound
 - Don't use `alloca` or variable-length arrays: they defeat the static stack
   analysis that embedded integrators rely on, `alloca` has no failure mode, and
-  neither is available on MSVC
+  neither is available on MSVC. The Makefile enforces this with `-Wvla -Walloca`
+- Keep each function's stack frame within 2048 bytes, which the Makefile
+  enforces with `-Wframe-larger-than` for builds without the unit tests or
+  instrumentation. This is a ratchet against growth, so move large working
+  storage into the context rather than raising the limit
+- Don't recurse, so that the worst-case stack depth remains bounded
 
 ### Performance Patterns
 
@@ -339,21 +346,43 @@ compiled code.
 ### Embedded AI Table
 
 The embedded AI table (`aitable.inc`) uses a macro-based DSL for compile-time
-initialization:
+initialization. Each distinct format specification ("spec") is defined once,
+as a sequence of components named after it, and is shared by every AI having
+that spec. Like the Syntax Dictionary, the table has one entry for each AI or
+range of AIs, giving the first AI and the final digit of the last:
 
 ```c
-AI_ENTRY( "01", NO_FNC1, DL_DATA_ATTR, N,14,14,MAN,csum,gcppos2,_, ..., "GTIN" ),
+static const struct aiComponent spec_N14_csum_gcppos2[] = { COMP( N,14,14,MAN,csum,gcppos2,_ ), SPEC_END };
+...
+AI_ENTRY( "01",   '1', NO_FNC1, DL_DATA_ATTR, spec_N14_csum_gcppos2, "ex=255,37 dlpkey=22,10,21|235", "GTIN" ),
+...
+AI_ENTRY( "3100", '5', NO_FNC1, DL_DATA_ATTR, spec_N6, "req=01,02 ex=310n", "NET WEIGHT (kg)" ),
 ```
 
 Techniques used:
 
-- **Token concatenation**: `cset_##c1` and `gs1_lint_##l00` convert symbolic names (e.g., `N`, `csum`) into C identifiers (`cset_N`, `gs1_lint_csum`)
-- **Placeholder macros**: `__` expands to null values for unused component slots
-- **Self-documenting constants**: `DO_FNC1`, `NO_FNC1`, `MAN`, `OPT` make entries readable
+- **Token concatenation**: `cset_##c` and `gs1_lint_##l0` convert symbolic names (e.g., `N`, `csum`) into C identifiers (`cset_N`, `gs1_lint_csum`)
+- **Shared specs and ranges**: about 70 distinct specs serve over 500 AIs in about 220 entries, so storing each once keeps the table small
+- **Self-documenting constants and names**: `DO_FNC1`, `NO_FNC1`, `MAN`, `OPT` and the spec names make entries readable
 - **Compile-time length**: `sizeof(ai) - 1` calculates AI string length without runtime cost
 - **Static initialization**: The entire table is initialized at compile time with zero runtime parsing
 
 This provides a human-readable format that is type-checked by the compiler and has no runtime overhead.
+
+The generator also emits the sorted list of DL key-qualifier sequences derived
+from the `dlpkey` attributes, which `gs1_populateDLkeyQualifiers` would
+otherwise build on the heap at init. That function remains for tables loaded
+from a Syntax Dictionary file, and `test_dl_embeddedKeyQualifiers` checks that
+the two lists agree.
+
+A table entry describes the syntax of each AI in its range, so code that needs
+a particular AI takes it from the AI data rather than from the entry. A loaded
+Syntax Dictionary stores a spec once for each run of consecutive entries
+having it, which is cheaper to find than a spec shared by every entry, as in
+the embedded table. The loader grows the entries and specs to fit the
+dictionary, then resizes them into a single allocation.
+`test_ai_embeddedVsLoadedTable` checks that the embedded table matches the
+vendored Syntax Dictionary as loaded.
 
 ### Unknown AI Vivification
 
@@ -378,11 +407,12 @@ Translations use conditional include files selected at compile time:
 
 Reusable utilities in `enc-private.h`:
 
-| Function           | Purpose                                                    |
-|--------------------|------------------------------------------------------------|
-| `gs1_binarySearch` | Binary search with compare and optional validate callbacks |
-| `gs1_tokenise`     | In-place tokenization without allocation                   |
-| `gs1_allDigits`    | Check if buffer contains only digits                       |
+| Function            | Purpose                                                     |
+|---------------------|-------------------------------------------------------------|
+| `gs1_binarySearch`  | Binary search with compare and optional validate callbacks  |
+| `gs1_insertionSort` | Stable sort with the interface of `qsort`, for short arrays |
+| `gs1_tokenise`      | In-place tokenization without allocation                    |
+| `gs1_allDigits`     | Check if buffer contains only digits                        |
 
 **Binary search with validation**: `gs1_binarySearch` takes two function pointers:
 
@@ -467,6 +497,7 @@ make -j $(nproc) app-cpp-static  # Standalone static C++ console app
 
 # Pass compile-time configuration macros
 make -j $(nproc) lib EXTRA_CFLAGS=-DEXCLUDE_SYNTAX_DICTIONARY_LOADER
+make -j $(nproc) test EXTRA_CFLAGS=-DGS1_ENCODERS_MAX_DATA=512
 ```
 
 Note: On macOS use `sysctl -n hw.ncpu` instead of `$(nproc)`.
@@ -542,8 +573,8 @@ make -j $(nproc) test SANITIZE=yes
 # Build and run including slow tests
 make -j $(nproc) test SLOW_TESTS=yes
 
-# Build and run specific test suite (regex match on test name)
-make test TEST="test_ai_"
+# Build and run the tests whose names contain a word, e.g. ai_lookupAIentry
+make test TEST=ai
 
 # Run tests against an external Syntax Dictionary
 GS1_TEST_SYNDICT=$(pwd)/gs1-syntax-dictionary.txt make test
@@ -559,6 +590,11 @@ make -j $(nproc) test MSAN=yes
 
 # GCC static analyser
 make -j $(nproc) test ANALYZER=yes
+
+# Cross-build for a Cortex-M core and run under QEMU with semihosting
+# (requires gcc-arm-none-eabi, libnewlib-arm-none-eabi and qemu-system-arm)
+make -j $(nproc) test-cortex-m
+make -j $(nproc) test-cortex-m CORTEX_M_CPU="-mcpu=cortex-m7" CORTEX_M_MACHINE=mps2-an500
 
 # Code coverage report (generates build-coverage/coverage-report/)
 # CI enforces 100% line coverage via `lcov --fail-under-lines 100`
@@ -620,7 +656,8 @@ add warning flags, since OSS-Fuzz supplies `$CC`, `$CXX`, `$CFLAGS`,
 `$CXXFLAGS` and `$LIB_FUZZING_ENGINE` in order to build each sanitizer and
 fuzzing engine combination itself. It also emits the per-target seed corpus
 zips and the `.options` files that cap generated input at `MAX_DATA+49`, the
-largest length the harnesses accept. See `maintenance/README.md` for how to
+largest length the data harnesses accept; the `syn` harness takes whole
+dictionaries, so it has none. See `maintenance/README.md` for how to
 test the integration locally.
 
 **Fuzzer configuration**: Each fuzzer derives a configuration bitmask from the
@@ -693,14 +730,25 @@ GitHub Actions workflow (`.github/workflows/gs1encoders.yml`) runs:
 - Linux CI with gcc (`-fanalyzer`) and clang (ASAN+LSAN+UBSAN, including the integer sanitizer)
 - MemorySanitizer build (clang+MSAN) on Linux
 - Valgrind memcheck on Linux
-- Fuzzing (clang+ASAN+LSAN+UBSAN+libFuzzer): builds the fuzzers, seeds each corpus and runs each fuzzer briefly, failing on any finding
+- Fuzzing (clang+ASAN+LSAN+UBSAN+libFuzzer): builds the fuzzers, seeds each corpus and runs each fuzzer briefly, failing on any finding;
+  then again with a `GS1_ENCODERS_MAX_DATA` that differs from run to run
 - 32-bit Linux CI with gcc and clang (sanitizers), including a brief run of each fuzzer
+- Native arm64 Linux CI (`ubuntu-24.04-arm`, where plain `char` is unsigned) with gcc and clang (sanitizers),
+  including the C++ wrapper tests and a brief run of each fuzzer
+- `-O3` with link-time optimisation on Linux, with gcc and clang, each both as a release build (`-DNDEBUG`) and under UBSan
+- Bare-metal Cortex-M (`arm-none-eabi-gcc`, where plain `char` is unsigned and enums are short): the library for M0+, M4, M7 and M33
+  cores, and the test suite run under QEMU for M0+, M3, M4 and M7, and for M0+ with `GS1_ENCODERS_MAX_DATA=512`,
+  the M0+ code running on an M3 since QEMU has no M0+ machine large enough, so unaligned accesses are not faulted as on an M0+;
+  a CPU fault is reported with its address and fails the run, and a hung run is stopped by `CORTEX_M_TIMEOUT`
 - Compile-time configuration macros: the test suite with each of `EXCLUDE_SYNTAX_DICTIONARY_LOADER` and `EXCLUDE_EMBEDDED_AI_TABLE`,
-  and a check that defining both is rejected
-- Windows CI with MSVC (warnings-as-errors, x64 Release)
+  and a check that defining both is rejected; the test suite with `GS1_ENCODERS_MAX_DATA` at its supported minimum of 512, at 95,
+  the lowest value for which the buffer sizing is calculated, and at a value that differs from run to run, and a check that a
+  library build below 512 is rejected
+- Windows CI with MSVC (warnings-as-errors, x64 Release), plus the C library and its tests in x64 Debug, Win32 Debug and Win32 Release;
+  the test harnesses print debug CRT reports and abort, since a dialog would hang the run
 - macOS CI with clang (ASAN+UBSAN; no LSAN on macOS)
 - C++17 wrapper test binary (`test-cpp`) under each of the above configurations, except MSAN which requires an instrumented C++ standard library
-- Static analysis (scan-build, cppcheck, IWYU)
+- Static analysis (scan-build, cppcheck, IWYU), and a check that the library has no writable global data, on which per-context thread safety depends
 - Code coverage with a hard 100%-line-coverage gate (`lcov --fail-under-lines 100`); HTML report uploaded as an artifact
 - ABI compatibility check vs the latest release tag (`abi-dumper` + `abi-compliance-checker`)
 - Java wrapper tests on Linux, macOS, Windows

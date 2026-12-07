@@ -20,6 +20,29 @@
 
 
 /*
+ *  Make MSVC debug CRT reports fatal and print them, since a dialog hangs unattended runs.
+ *
+ */
+#if defined(_MSC_VER) && defined(_DEBUG)
+#  include <crtdbg.h>
+#  include <stdio.h>
+#  include <stdlib.h>
+// cppcheck-suppress constParameterCallback ; signature fixed by _CRT_REPORT_HOOK
+static int gs1_test_crt_report(int type, char *msg, int *ret) {
+	(void)ret;
+	fputs(msg, stderr);
+	if (type != _CRT_WARN)
+		abort();
+	return 1;
+}
+#  define TEST_INIT do {						\
+	_CrtSetReportHook(gs1_test_crt_report);				\
+	_set_abort_behavior(0, _CALL_REPORTFAULT);			\
+} while (0)
+#endif
+
+
+/*
  *  Permit sprintf on MacOS clang.
  *  Don't perform code analysis of third-party code that is only used for testing.
  *
@@ -58,6 +81,7 @@ TEST_LIST = {
      */
     { "api_getVersion", test_api_getVersion },
     { "api_strtok_r", test_api_strtok_r },
+    { "api_insertionSort", test_api_insertionSort },
     { "api_instanceSize", test_api_instanceSize },
     { "api_init", test_api_init },
 #ifndef EXCLUDE_EMBEDDED_AI_TABLE
@@ -82,6 +106,12 @@ TEST_LIST = {
     { "api_getDLignoredQueryParams", test_api_getDLignoredQueryParams },
     { "api_copyDLignoredQueryParams", test_api_copyDLignoredQueryParams },
     { "api_allocFailures", test_api_allocFailures },
+#ifndef EXCLUDE_EMBEDDED_AI_TABLE
+    { "api_initNoHeap", test_api_initNoHeap },
+#endif
+#ifndef EXCLUDE_SYNTAX_DICTIONARY_LOADER
+    { "api_outStrWorstCase", test_api_outStrWorstCase },
+#endif
 #if !defined(EXCLUDE_SYNTAX_DICTIONARY_LOADER) && !defined(EXCLUDE_EMBEDDED_AI_TABLE)
     { "api_brokenPrefixSyndict", test_api_brokenPrefixSyndict },
     { "api_tooManyDLkeyQualifiersSyndict", test_api_tooManyDLkeyQualifiersSyndict },
@@ -96,7 +126,8 @@ TEST_LIST = {
     { "syn_parseSyntaxDictionaryEntry", test_syn_parseSyntaxDictionaryEntry },
     { "syn_attrTemplateForm", test_syn_attrTemplateForm },
     { "syn_allocFailures", test_syn_allocFailures },
-    { "syn_capacityOverflow", test_syn_capacityOverflow },
+    { "syn_loadGrowth", test_syn_loadGrowth },
+    { "syn_sharedSpecs", test_syn_sharedSpecs },
     { "syn_cannotReadFile", test_syn_cannotReadFile },
     { "syn_strdupFailures", test_syn_strdupFailures },
     { "syn_lineTooLong", test_syn_lineTooLong },
@@ -110,11 +141,16 @@ TEST_LIST = {
      *
      */
     { "ai_lookupAIentry", test_ai_lookupAIentry },
+    { "ai_rangedAIs", test_ai_rangedAIs },
+    { "ai_sortAIs", test_ai_sortAIs },
     { "ai_existsInAIdata", test_ai_existsInAIdata },
     { "ai_test_ai_checkAIlengthByPrefix", test_ai_checkAIlengthByPrefix },
     { "ai_AItableVsPrefixLength", test_ai_AItableVsPrefixLength },
     { "ai_AItableVsIsFNC1required", test_ai_AItableVsIsFNC1required },
     { "ai_AItableVsLoaderCaps", test_ai_AItableVsLoaderCaps },
+#if !defined(EXCLUDE_SYNTAX_DICTIONARY_LOADER) && !defined(EXCLUDE_EMBEDDED_AI_TABLE)
+    { "ai_embeddedVsLoadedTable", test_ai_embeddedVsLoadedTable },
+#endif
     { "ai_gs1_parseAIdata", test_ai_parseAIdata },
     { "ai_linters", test_ai_linters },
     { "ai_errMarkup", test_ai_errMarkup },
@@ -134,9 +170,13 @@ TEST_LIST = {
     { "dl_URIunescape", test_dl_URIunescape },
     { "dl_URIescape", test_dl_URIescape },
     { "dl_generateDLuri", test_dl_generateDLuri },
-    { "dl_allocFailures", test_dl_allocFailures },
 #ifndef EXCLUDE_SYNTAX_DICTIONARY_LOADER
+    { "dl_allocFailures", test_dl_allocFailures },
+#ifndef EXCLUDE_EMBEDDED_AI_TABLE
+    { "dl_embeddedKeyQualifiers", test_dl_embeddedKeyQualifiers },
+#endif
     { "dl_keyQualifierLimit", test_dl_keyQualifierLimit },
+    { "dl_rangedAIs", test_dl_rangedAIs },
 #endif
 
 
