@@ -162,9 +162,7 @@ static const struct aiEntry* aiEntryFromAlpha(const gs1_encoder* const ctx, cons
 	*ai = alpha_ai_map[index].ai;
 	entry = gs1_lookupAIentry(ctx, *ai, strlen(*ai));
 
-	assert(entry);
-
-	return entry;
+	return entry;		// NULL if a loaded Syntax Dictionary lacks the AI
 
 }
 
@@ -232,8 +230,10 @@ static bool addDLkeyQualifiers(gs1_encoder* const ctx, char*** const dlKeyQualif
 	 *
 	 */
 	*addedQualifiers = GS1_ENCODERS_MALLOC(key_len + 1);
-	if (!*addedQualifiers)
+	if (!*addedQualifiers) {
+		SET_ERR(FAILED_TO_MALLOC_FOR_KEY_QUALIFIERS);
 		return false;
+	}
 	memcpy(*addedQualifiers, key, key_len);
 	(*addedQualifiers)[key_len] = '\0';
 	(*pos)++;
@@ -254,8 +254,10 @@ static bool addDLkeyQualifiers(gs1_encoder* const ctx, char*** const dlKeyQualif
 			assert(total_len <= MAX_AI_ATTR_LEN + 1);		// Must fit in original buf size
 
 			q_new = GS1_ENCODERS_MALLOC(total_len);
-			if (!q_new)
+			if (!q_new) {
+				SET_ERR(FAILED_TO_MALLOC_FOR_KEY_QUALIFIERS);
 				return false;
+			}
 
 			memcpy(q_new, addedQualifiers[k], q_len);
 			q_new[q_len] = ' ';
@@ -621,7 +623,7 @@ static bool parseDLAIvaluePair(gs1_encoder* const ctx, const struct aiEntry* con
 
 	// Perform certain checks at parse time, before processing the
 	// components with the linters
-	if (!gs1_aiValLengthContentCheck(ctx, ai, entry, outval, (size_t)vallen))
+	if (!gs1_aiValLengthContentCheck(ctx, ai, ailen, entry, outval, (size_t)vallen))
 		goto fail;
 
 	// Update the AI data
@@ -1139,7 +1141,7 @@ char* gs1_generateDLuri(gs1_encoder* const ctx, const char* const stem) {
 		while (gs1_tokenise(NULL, ' ', &tok2)) {
 
 			assert(tok2.len >= MIN_AI_LEN && tok2.len <= MAX_AI_LEN);
-			if (!existsInAIdata(ctx, tok2.ptr, tok2.len, NULL, NULL)) {
+			if (!gs1_existsInAIdata(ctx, tok2.ptr, tok2.len, NULL, NULL)) {
 				satisfied = false;
 				break;
 			}
@@ -1165,7 +1167,7 @@ char* gs1_generateDLuri(gs1_encoder* const ctx, const char* const stem) {
 
 		assert(tok.len >= MIN_AI_LEN && tok.len <= MAX_AI_LEN);		/* Validated at dictionary load */
 
-		existsInAIdata(ctx, tok.ptr, tok.len, NULL, &match);
+		gs1_existsInAIdata(ctx, tok.ptr, tok.len, NULL, &match);
 		assert(match);		// Should never fail since key-qualifier selection ensures all present
 
 		pathAIs[i] = match;
@@ -1778,6 +1780,9 @@ void test_dl_parseDLuri(void) {
 	test_parseDLuri(OK,
 		"https://example.com/01/09520123456788?99=XYZ&89=ABC123",
 		"^010952012345678899XYZ^89ABC123");
+	test_parseDLuri(DUPLICATE_AI,								// Unknown AIs sharing a prefix
+		"https://example.com/01/09520123456788?041=X&0414=Y&041=Z",
+		"");
 	gs1_encoder_setValidationEnabled(ctx, gs1_encoder_vUNKNOWN_AI_NOT_DL_ATTR, true);
 	gs1_encoder_setPermitUnknownAIs(ctx, false);
 
@@ -2189,7 +2194,7 @@ static void do_test_testGenerateDLuri(gs1_encoder* const ctx, const char* const 
 
 	ctx->numAIs = 0;
 	ctx->numSortedAIs = 0;
-	TEST_CHECK((ret = gs1_parseAIdata(ctx, aiData, out, sizeof(out)-1)) == true);
+	TEST_CHECK((ret = gs1_parseAIdata(ctx, aiData, strlen(aiData), out, sizeof(out)-1)) == true);
 	TEST_MSG("Parse failed for non-pair validation reasons. Err: %s", ctx->errMsg);
 	if (!ret)
 		return;
@@ -2496,8 +2501,11 @@ void test_dl_keyQualifierLimit(void) {
 	fputs("8888  ?  N4  dlpkey=10,11,12,13,14,15  # T\n", fp);	// 6 qualifiers
 	fclose(fp);
 	{
-		gs1_encoder_init_opts_t opts = { .struct_size = sizeof(opts), .syntaxDictionary = path };
+		gs1_encoder_init_status_t status;
+		gs1_encoder_init_opts_t opts = { .struct_size = sizeof(opts), .syntaxDictionary = path,
+						 .flags = gs1_encoder_iFALLBACK_ON_SYNDICT_ERROR, .status = &status };
 		TEST_ASSERT((ctx = gs1_encoder_init_ex(NULL, &opts)) != NULL);
+		TEST_CHECK(status == GS1_ENCODERS_INIT_FALLBACK_TO_EMBEDDED_TABLE);
 		TEST_CHECK(!gs1_encoder_setAIdataStr(ctx, "(8888)1234"));
 		TEST_CHECK(ctx->err == gs1_encoder_eAI_UNRECOGNISED);
 		gs1_encoder_free(ctx);
@@ -2538,6 +2546,8 @@ void test_dl_rangedAIs(void) {
 	TEST_CHECK(strcmp(gs1_encoder_getAIdataStr(ctx), "(01)12312312312333(17)201225") == 0);
 	TEST_CHECK(!gs1_encoder_setDataStr(ctx, "https://a/8018/123456789012345675?8019=123"));
 	TEST_CHECK(ctx->err == gs1_encoder_eAI_SHOULD_BE_IN_PATH_INFO);
+	TEST_CHECK(!gs1_encoder_setDataStr(ctx, "https://a/sscc/006141411234567890"));	// Alpha for an AI not in the dictionary
+	TEST_CHECK(ctx->err == gs1_encoder_eNO_GS1_DL_KEYS_FOUND_IN_PATH_INFO);
 
 	TEST_CHECK(gs1_encoder_setAIdataStr(ctx, "(8018)123456789012345675(8019)123"));
 	TEST_CHECK((uri = gs1_encoder_getDLuri(ctx, "https://a")) != NULL && strcmp(uri, "https://a/8018/123456789012345675/8019/123") == 0);

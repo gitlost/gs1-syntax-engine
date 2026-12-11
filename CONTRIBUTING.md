@@ -70,6 +70,8 @@ how users must structure their applications.
 - Use Doxygen-style comments for public API functions (`@param`, `@return`, `@note`)
 - Use `size_t` for iterating unbounded memory, otherwise native-width `int` if sufficient; avoid smaller types that may actually reduce performance
 - Use `DIAG_{PUSH,POP,DISABLE_*}` macros to suppress warnings in specific code sections while maintaining `-Werror` builds
+- Don't cast a pointer to a type of stricter alignment, e.g. a `char` buffer to a struct, since an unaligned access faults on cores such as the Cortex-M0+;
+  the Makefile enforces this on every target with GCC's `-Wcast-align=strict` or Clang's `-Wcast-align`
 
 ### Error Handling
 
@@ -79,6 +81,8 @@ how users must structure their applications.
 - Setter functions return `bool` (true=success, false=failure)
 - Error details stored in context, retrieved via `gs1_encoder_getErrMsg(ctx)`
 - Use `SET_ERR()` and `SET_ERR_V()` macros for consistent error reporting with optional format arguments
+- The messages are formatted by `gs1_formatErrMsg()` rather than `snprintf()`, so they may use only the conversions
+  `%s`, `%.<n>s`, `%.*s`, `%c`, `%d` and `%%`, which CI checks
 
 **Appropriate use of goto is encouraged:**
 
@@ -216,6 +220,7 @@ Use prefixes to avoid collisions with user code:
 | `gs1-syntax-dictionary.txt`  | Vendored copy of GS1 Barcode Syntax Dictionary       |
 | `aitable.inc`                | Embedded AI table (generated from Syntax Dictionary) |
 | `syntax/*`                   | Vendored copy of Syntax Dictionary linter routines   |
+| `no-heap.h`                  | Heap stubs for a build that needs no allocator       |
 | `debug.h`                    | Debugging macros (`DEBUG_PRINT`)                     |
 | `tr.h`, `tr_EN.h`            | Error message translation system                     |
 | `example.c`                  | C API usage example (`make example`)                 |

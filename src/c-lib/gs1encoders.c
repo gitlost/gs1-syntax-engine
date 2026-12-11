@@ -19,6 +19,7 @@
  */
 
 #include <assert.h>
+#include <stdarg.h>
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
@@ -52,6 +53,17 @@ __ATTR_CONST size_t gs1_encoder_instanceSize(void) {
 __ATTR_CONST int gs1_encoder_getMaxDataStrLength(void) {
 	return MAX_DATA;
 }
+
+
+#ifndef EXCLUDE_SYNTAX_DICTIONARY_LOADER
+static __ATTR_CONST bool isAllocationFailure(const gs1_encoder_err_t err) {
+	return err == gs1_encoder_eFAILED_TO_ALLOCATE_AI_TABLE ||
+	       err == gs1_encoder_eFAILED_TO_ALLOCATE_MEMORY_FOR_ATTRS ||
+	       err == gs1_encoder_eFAILED_TO_ALLOCATE_MEMORY_FOR_TITLE ||
+	       err == gs1_encoder_eFAILED_TO_MALLOC_FOR_KEY_QUALIFIERS ||
+	       err == gs1_encoder_eFAILED_TO_REALLOC_FOR_KEY_QUALIFIERS;
+}
+#endif
 
 
 gs1_encoder* gs1_encoder_init_ex(void *mem, const gs1_encoder_init_opts_t *opts) {
@@ -151,9 +163,12 @@ gs1_encoder* gs1_encoder_init_ex(void *mem, const gs1_encoder_init_opts_t *opts)
 #ifndef EXCLUDE_SYNTAX_DICTIONARY_LOADER
 	if (syntaxDictionary) {
 		sd = gs1_loadSyntaxDictionary(ctx, syntaxDictionary);
+		if (sd && !gs1_setAItable(ctx, sd))	// Rejected, and already released
+			sd = NULL;
 		if (!sd) {
 			if (!fallbackOnError)
-				RETURN_FAIL(GS1_ENCODERS_INIT_FAILED_LOADING_SYNDICT, ctx->errMsg);
+				RETURN_FAIL(isAllocationFailure(ctx->err) ? GS1_ENCODERS_INIT_FAILED_NO_MEM : GS1_ENCODERS_INIT_FAILED_LOADING_SYNDICT,
+					    ctx->errMsg);
 #ifndef EXCLUDE_EMBEDDED_AI_TABLE
 			syndictLoadFailed = true;
 #endif
@@ -177,32 +192,13 @@ gs1_encoder* gs1_encoder_init_ex(void *mem, const gs1_encoder_init_opts_t *opts)
 				msgBuf[msgBufSize - 1] = '\0';
 			}
 		}
+
+		if (unlikely(!gs1_setAItable(ctx, NULL))) RETURN_FAIL(GS1_ENCODERS_INIT_FAILED_AI_TABLE_CORRUPT, ctx->errMsg);	// LCOV_EXCL_LINE: the embedded table is generated from a valid dictionary
 #else
 		RETURN_FAIL(GS1_ENCODERS_INIT_FAILED_NO_EMBEDDED_TABLE, "Embedded AI table not available");
 #endif
 	}
 
-	// LCOV_EXCL_START: only fails under EXCLUDE_EMBEDDED_AI_TABLE; otherwise setAItable falls back to embedded
-	if (!gs1_setAItable(ctx, sd)) {
-
-		gs1_encoder_init_status_t localStatus;
-
-		switch (ctx->err) {
-		case gs1_encoder_eFAILED_TO_MALLOC_FOR_KEY_QUALIFIERS:
-		case gs1_encoder_eFAILED_TO_REALLOC_FOR_KEY_QUALIFIERS:
-			localStatus = GS1_ENCODERS_INIT_FAILED_NO_MEM;
-			break;
-		case gs1_encoder_eAI_TABLE_BROKEN_PREFIXES_DIFFER_IN_LENGTH:
-			localStatus = GS1_ENCODERS_INIT_FAILED_AI_TABLE_CORRUPT;
-			break;
-		default:
-			localStatus = GS1_ENCODERS_INIT_FAILED_NO_EMBEDDED_TABLE;
-			break;
-		}
-		RETURN_FAIL(localStatus, ctx->errMsg);
-
-	}
-	// LCOV_EXCL_STOP
 	gs1_loadValidationTable(ctx);
 
 	return ctx;
@@ -433,23 +429,24 @@ fail:
 
 bool gs1_encoder_setAIdataStr(gs1_encoder* const ctx, const char* const aiData) {
 
-	char *cc;
+	size_t len;
+	const char *cc;
 
 	assert(ctx);
 	assert(aiData);
 	reset_error(ctx);
 
+	len = strlen(aiData);
+
 	// Validate AI data
 	ctx->numAIs = 0;
 	ctx->numSortedAIs = 0;
-	if ((cc = strchr((char*)aiData, '|')) != NULL)	// Composite symbol
+	if ((cc = memchr(aiData, '|', len)) != NULL)	// Composite symbol, parsed without modifying the input
 	{
 
 		char* p;
 
-		*cc = '\0';					// Delimit end of linear component
-
-		if (!gs1_parseAIdata(ctx, aiData, ctx->dataStr, MAX_DATA))
+		if (!gs1_parseAIdata(ctx, aiData, (size_t)(cc - aiData), ctx->dataStr, MAX_DATA))
 			goto fail;
 
 		p = ctx->dataStr + strlen(ctx->dataStr);
@@ -465,14 +462,12 @@ bool gs1_encoder_setAIdataStr(gs1_encoder* const ctx, const char* const aiData) 
 		if (!gs1_appendAIvalue(ctx, aiValue_ccsep, NULL, NULL, 0, NULL, 0, DL_PATH_ORDER_ATTRIBUTE))
 			goto fail;
 
-		if (!gs1_parseAIdata(ctx, cc+1, p, MAX_DATA - (size_t)(p - ctx->dataStr)))
+		if (!gs1_parseAIdata(ctx, cc+1, len - (size_t)(cc+1 - aiData), p, MAX_DATA - (size_t)(p - ctx->dataStr)))
 			goto fail;
-
-		*cc = '|';					// Restore original "|"
 
 	}
 	else {							// Linear-only symbol
-		if (!gs1_parseAIdata(ctx, aiData, ctx->dataStr, MAX_DATA))
+		if (!gs1_parseAIdata(ctx, aiData, len, ctx->dataStr, MAX_DATA))
 			goto fail;
 	}
 
@@ -642,7 +637,7 @@ static void copyStringList(gs1_encoder* const ctx, void* const buf, const size_t
 	char *p;
 	char **strs;
 	int i, num;
-	int rem = (int)max;
+	size_t rem = max;
 
 	assert(ctx);
 	reset_error(ctx);
@@ -654,12 +649,12 @@ static void copyStringList(gs1_encoder* const ctx, void* const buf, const size_t
 
 	p = buf;
 	for (i = 0; i < num; i++) {
-		size_t len = strlen(strs[i]);
-		rem -= (int)len + 1;
-		if (rem < 0) {
+		const size_t len = strlen(strs[i]);
+		if (len >= rem) {	// No room for the string and its separator or NUL
 			*(char*)buf = '\0';
 			return;
 		}
+		rem -= len + 1;
 		if (i != 0)
 			*p++ = sep;
 		memcpy(p, strs[i], len);
@@ -864,6 +859,117 @@ char* gs1_strdup_alloc(const char *s) {
 
 }
 
+
+static void appendErrMsg(char* const buf, const size_t size, size_t* const pos, const char* const s, const size_t len) {
+
+	size_t room;
+
+	assert(*pos < size);
+
+	room = size - 1 - *pos;
+	if (len < room)
+		room = len;
+	memcpy(buf + *pos, s, room);
+	*pos += room;
+
+}
+
+static void appendDecimal(char* const buf, const size_t size, size_t* const pos, const int v) {
+
+	char digits[sizeof(int) * 3 + 1];
+	char *p = digits + sizeof(digits);
+	unsigned int u = v < 0 ? (unsigned int)-(v + 1) + 1U : (unsigned int)v;	// Without overflow for INT_MIN
+
+	do {
+		*--p = (char)('0' + u % 10);
+		u /= 10;
+	} while (u);
+	if (v < 0)
+		*--p = '-';
+
+	appendErrMsg(buf, size, pos, p, (size_t)(digits + sizeof(digits) - p));
+
+}
+
+/*
+ *  Formats an error message as snprintf() would, so that the library needs no
+ *  formatted output functions. Only the conversions that the messages use are
+ *  supported: %s, %.<n>s, %.*s, %c, %d and %%.
+ */
+DIAG_PUSH
+DIAG_DISABLE_ANALYZER_VA_ARG		// The analyzer cannot follow the format, so assumes any conversion may come next
+void gs1_formatErrMsg(char* const buf, const size_t size, const char *fmt, ...) {
+
+	va_list ap;
+	size_t pos = 0;
+
+	assert(buf);
+	assert(size > 0);
+	assert(fmt);
+
+	va_start(ap, fmt);
+
+	for (; *fmt; fmt++) {
+
+		size_t prec = SIZE_MAX;		// Unlimited
+		const char *s;
+		size_t len;
+		char c;
+
+		if (*fmt != '%') {
+			appendErrMsg(buf, size, &pos, fmt, 1);
+			continue;
+		}
+
+		if (*++fmt == '.') {
+			if (*++fmt == '*') {
+				const int p = va_arg(ap, int);
+				if (p >= 0)		// A negative precision is taken as omitted
+					prec = (size_t)p;
+				fmt++;
+			} else {
+				prec = 0;
+				for (; *fmt >= '0' && *fmt <= '9'; fmt++)	// Saturating
+					prec = prec <= (SIZE_MAX - 9) / 10 ? prec * 10 + (size_t)(*fmt - '0') : SIZE_MAX;
+			}
+		}
+
+		switch (*fmt) {
+
+		case 's':
+			s = va_arg(ap, const char*);
+			assert(s);
+			for (len = 0; len < prec && s[len]; len++);	// Within the precision the string need not be terminated
+			appendErrMsg(buf, size, &pos, s, len);
+			break;
+
+		case 'c':
+			assert(prec == SIZE_MAX);
+			c = (char)va_arg(ap, int);
+			appendErrMsg(buf, size, &pos, &c, 1);
+			break;
+
+		case 'd':
+			assert(prec == SIZE_MAX);
+			appendDecimal(buf, size, &pos, va_arg(ap, int));
+			break;
+
+		default:
+			assert(*fmt == '%');		// Other conversions are unsupported
+			if (unlikely(*fmt != '%')) goto out;	// Stop rather than take arguments of unknown type
+			appendErrMsg(buf, size, &pos, "%", 1);
+			break;
+		}
+
+	}
+
+out:
+	va_end(ap);
+	buf[pos] = '\0';
+
+}
+DIAG_POP
+
 /*
  *  Implements a binarySearch for needle within haystack array, followed by
  *  optional validation of the result.
@@ -902,13 +1008,11 @@ __ATTR_PURE ptrdiff_t gs1_binarySearch(const void* const needle, const void* con
 			 *  that passes validation.
 			 *
 			 */
-			// LCOV_EXCL_START: defensive backward retry; current validating callers' data lands bsearch directly on the target
 			for (i = m; i > 0; i--)
 				if (compare(needle, haystack, i - 1) != 0)
 					break;
 				else if (validate(needle, haystack, i - 1))
 					return (ptrdiff_t)(i - 1);
-			// LCOV_EXCL_STOP
 
 			for (i = m + 1; i < haystack_size; i++)
 				if (compare(needle, haystack, i) != 0)
@@ -943,11 +1047,9 @@ void gs1_insertionSort(void* const base, const size_t nmemb, const size_t size, 
 	assert(size <= sizeof(tmp));
 
 	for (i = 1; i < nmemb; i++) {
-		for (j = i; j > 0 && compar(b + (j-1) * size, b + i * size) > 0; j--);
-		if (j == i)		// Already in place
-			continue;
 		memcpy(tmp, b + i * size, size);
-		memmove(b + (j+1) * size, b + j * size, (i-j) * size);
+		for (j = i; j > 0 && compar(b + (j-1) * size, tmp) > 0; j--)
+			memcpy(b + j * size, b + (j-1) * size, size);
 		memcpy(b + j * size, tmp, size);
 	}
 
@@ -955,6 +1057,8 @@ void gs1_insertionSort(void* const base, const size_t nmemb, const size_t size, 
 
 
 #ifdef UNIT_TESTS
+
+#include <limits.h>
 
 #define TEST_NO_MAIN
 #include "acutest.h"
@@ -1043,6 +1147,101 @@ void test_api_strtok_r(void) {
 	TEST_CHECK(gs1_strtok_r(empty, ",", &saveptr) == NULL);
 
 }
+
+
+// Formats into whole buffers prefilled alike, at every size, so that any byte
+// written beyond the terminator differs from snprintf()
+#define CHECK_FMT(...) do {								\
+	size_t sz;									\
+	for (sz = 1; sz <= sizeof(exp); sz++) {						\
+		memset(exp, 0x5A, sizeof(exp));						\
+		memset(got, 0x5A, sizeof(got));						\
+		snprintf(exp, sz, __VA_ARGS__);						\
+		gs1_formatErrMsg(got, sz, __VA_ARGS__);					\
+		if (!TEST_CHECK(memcmp(exp, got, sizeof(exp)) == 0)) {			\
+			TEST_MSG("Size %d: expected '%s', got '%s'", (int)sz, exp, got);	\
+			break;								\
+		}									\
+	}										\
+} while (0)
+
+static uint32_t fmtRand(uint64_t* const state) {
+	*state = (*state * 1664525U + 1013904223U) & 0xFFFFFFFFU;	// Without unsigned overflow
+	return (uint32_t)(*state >> 8);
+}
+
+void test_api_formatErrMsg(void) {
+
+	static const char unterminated[3] = { 'x', 'y', 'z' };
+	char exp[48], got[48];
+	char s1[24], s2[24];
+	uint64_t state = 1;
+	long i;
+#ifdef SLOW_TESTS
+	const long iterations = 20000;
+#else
+	const long iterations = 2000;
+#endif
+
+	CHECK_FMT("Plain text, truncated at the smaller sizes");
+	CHECK_FMT("%%");
+	CHECK_FMT("a%%b%%");
+	CHECK_FMT("%d", 0);
+	CHECK_FMT("%d", 7);
+	CHECK_FMT("%d", -7);
+	CHECK_FMT("%d", 10);
+	CHECK_FMT("%d", 8191);
+	CHECK_FMT("%d", INT_MAX);
+	CHECK_FMT("%d", INT_MIN);
+	CHECK_FMT("[%d|%d]", INT_MIN, INT_MAX);
+	CHECK_FMT("%c", 'A');
+	CHECK_FMT("%c%c", '9', '\x7F');
+	CHECK_FMT("%c", '\xE9');
+	CHECK_FMT("<%c>", '\0');					// Embeds a NUL
+	CHECK_FMT("%s", "");
+	CHECK_FMT("%s", "abc");
+	CHECK_FMT("%.4s...", "ab");
+	CHECK_FMT("%.4s...", "abcd");
+	CHECK_FMT("%.4s...", "abcdefgh");
+	CHECK_FMT("%.0s|", "abc");
+	CHECK_FMT("%.s|", "abc");
+	CHECK_FMT("%.12s|", "abcdefghijklmnopq");
+	CHECK_FMT("%.00003s|", "abcdef");
+	CHECK_FMT("%.*s|", 0, "abc");
+	CHECK_FMT("%.*s|", 2, "abc");
+	CHECK_FMT("%.*s|", 9, "abc");
+	CHECK_FMT("%.*s|", -1, "abc");				// Negative precision is taken as omitted
+	CHECK_FMT("%.*s|", 3, unterminated);			// Not read beyond the precision
+	CHECK_FMT("%.3s|", unterminated);
+	CHECK_FMT("AI (%.*s) with AI (%.*s): %s %d%c%%", 2, "0123", 4, "8030", "msg", -42, '!');
+
+	// Random arguments to formats having each conversion, at random sizes
+	for (i = 0; i < iterations; i++) {
+		size_t j;
+		const size_t n1 = fmtRand(&state) % sizeof(s1);
+		const size_t n2 = fmtRand(&state) % sizeof(s2);
+		const int p = (int)(fmtRand(&state) % 40) - 5;
+		const uint32_t r = (fmtRand(&state) & 0xFFFFU) << 16 | (fmtRand(&state) & 0xFFFFU);
+		const int d = r & 0x80000000U ? -(int)(r & 0x7FFFFFFFU) - 1 : (int)r;	// Any int, including INT_MIN
+		const char c = (char)(fmtRand(&state) % 255 + 1);
+		for (j = 0; j < n1; j++)
+			s1[j] = (char)(fmtRand(&state) % 255 + 1);
+		s1[n1] = '\0';
+		for (j = 0; j < n2; j++)
+			s2[j] = (char)(fmtRand(&state) % 255 + 1);
+		s2[n2] = '\0';
+		TEST_CASE_("Iteration %ld", i);
+		CHECK_FMT("%s", s1);
+		CHECK_FMT("%.*s|%.*s", p, s1, p / 2, s2);
+		CHECK_FMT("x%dy%cz", d, c);
+		CHECK_FMT("%.4s%%%s%d", s1, s2, d % 1000);
+		CHECK_FMT("%.12s|%.20s", s1, s2);
+		CHECK_FMT("AI (%.*s) with AI (%.*s): %s %d%c", p, s2, (int)n1, s1, s2, d, c);
+	}
+
+}
+
+#undef CHECK_FMT
 
 
 void test_api_instanceSize(void) {
@@ -1885,6 +2084,35 @@ void test_api_dataStr(void) {
 }
 
 
+void test_api_setAIdataStrConstInput(void) {
+
+	static const char good[] = "(01)09521234543213|(21)ABC123";
+	static const char bad[] = "(01)09521234543213|(99)BAD^CHAR";
+	char buf[sizeof(bad)];
+	gs1_encoder* ctx;
+
+	TEST_ASSERT((ctx = gs1_encoder_unit_test_init()) != NULL);
+	TEST_ASSERT(gs1_encoder_setSym(ctx, gs1_encoder_sGS1_128_CCA));
+
+	// The composite separator is not overwritten, even transiently
+	memcpy(buf, good, sizeof(good));
+	TEST_CHECK(gs1_encoder_setAIdataStr(ctx, buf));
+	TEST_CHECK(strcmp(buf, good) == 0);
+	TEST_CHECK(strcmp(gs1_encoder_getAIdataStr(ctx), good) == 0);
+
+	memcpy(buf, bad, sizeof(bad));
+	TEST_CHECK(!gs1_encoder_setAIdataStr(ctx, buf));
+	TEST_CHECK(strcmp(buf, bad) == 0);			// Left intact on failure
+
+	// Read-only input
+	TEST_CHECK(gs1_encoder_setAIdataStr(ctx, "(01)09521234543213|(21)ABC123"));
+	TEST_CHECK(!gs1_encoder_setAIdataStr(ctx, "(01)09521234543213|(99)BAD^CHAR"));
+
+	gs1_encoder_free(ctx);
+
+}
+
+
 void test_api_getAIdataStr(void) {
 
 	gs1_encoder* ctx;
@@ -2191,6 +2419,14 @@ DIAG_DISABLE_DEPRECATED_DECLARATIONS
 	gs1_encoder_copyHRI(ctx, (void*)buf, needed - 1);
 	TEST_CHECK(buf[0] == '\0');
 
+	// Exactly large enough
+	gs1_encoder_copyHRI(ctx, (void*)buf, needed);
+	TEST_CHECK(strlen(buf) == needed - 1);
+
+	// A size beyond the range of int is not truncated
+	gs1_encoder_copyHRI(ctx, (void*)buf, SIZE_MAX);
+	TEST_CHECK(strcmp(buf, "(01) 12312312312333|(10) ABC123|(99) COMPOSITE") == 0);
+
 	// max == 0 has no room even for a NUL, so nothing must be written
 	buf[0] = 'X';
 	gs1_encoder_copyHRI(ctx, (void*)buf, 0);
@@ -2385,17 +2621,23 @@ void test_api_allocFailures(void) {
 #endif
 	}
 
-#if defined(EXCLUDE_EMBEDDED_AI_TABLE) && !defined(EXCLUDE_SYNTAX_DICTIONARY_LOADER)
-	// Without an embedded table to fall back to, failing to build the DL key-qualifier list fails init
+#ifndef EXCLUDE_SYNTAX_DICTIONARY_LOADER
+	// Without the fallback flag, a failed allocation while loading the Syntax Dictionary fails init, saying why
 	{
 		gs1_encoder_init_status_t status = GS1_ENCODERS_INIT_SUCCESS;
+		char msg[128];
 		gs1_encoder_init_opts_t opts = {
 			.struct_size		= sizeof(gs1_encoder_init_opts_t),
 			.status			= &status,
+			.msgBuf			= msg,
+			.msgBufSize		= sizeof(msg),
 			.syntaxDictionary	= "gs1-syntax-dictionary.txt",
 		};
-		bool sawNoMem = false;
 		int i;
+		FILE* const fp = fopen("gs1-syntax-dictionary.txt", "r");
+		if (fp == NULL)
+			goto skip_keyQualifierNoMem;	// LCOV_EXCL_LINE: skipped when the Syntax Dictionary is not in the working directory
+		fclose(fp);
 		for (i = 2; ; i++) {			// Alloc 1 is the context, whose failure is tested above
 			gs1_encoder *ctx2;
 			test_alloc_fail_at = i;
@@ -2405,11 +2647,11 @@ void test_api_allocFailures(void) {
 				gs1_encoder_free(ctx2);
 				break;
 			}
-			// cppcheck-suppress knownConditionTrueFalse ; status is written through opts.status
-			sawNoMem |= (status == GS1_ENCODERS_INIT_FAILED_NO_MEM);
+			TEST_CHECK(status == GS1_ENCODERS_INIT_FAILED_NO_MEM && *msg != '\0');
+			TEST_MSG("Allocation %d failed with status %d and message \"%s\"", i, status, msg);
 		}
-		TEST_CHECK(sawNoMem);
 	}
+skip_keyQualifierNoMem:
 #endif
 
 #ifndef EXCLUDE_SYNTAX_DICTIONARY_LOADER
@@ -2563,6 +2805,61 @@ void test_api_outStrWorstCase(void) {
 
 #if !defined(EXCLUDE_SYNTAX_DICTIONARY_LOADER) && !defined(EXCLUDE_EMBEDDED_AI_TABLE)
 
+static void checkRejectedSyndict(const char* const path, const gs1_encoder_err_t err) {
+
+	gs1_encoder *ctx;
+	struct aiEntry *sd;
+	FILE *fp;
+	gs1_encoder_init_status_t status;
+	char msg[256];
+	gs1_encoder_init_opts_t opts = {
+		.struct_size		= sizeof(gs1_encoder_init_opts_t),
+		.syntaxDictionary	= path,
+		.status			= &status,
+		.msgBuf			= msg,
+		.msgBufSize		= sizeof(msg),
+	};
+
+	// Not used without the fallback flag
+	TEST_CHECK(gs1_encoder_init_ex(NULL, &opts) == NULL);
+	TEST_CHECK(status == GS1_ENCODERS_INIT_FAILED_LOADING_SYNDICT);
+	TEST_CHECK(*msg != '\0');
+
+	// Fallback to the embedded table is reported
+	opts.flags = gs1_encoder_iFALLBACK_ON_SYNDICT_ERROR;
+	TEST_CHECK((ctx = gs1_encoder_init_ex(NULL, &opts)) != NULL);
+	TEST_CHECK(status == GS1_ENCODERS_INIT_FALLBACK_TO_EMBEDDED_TABLE);
+	TEST_CHECK(*msg != '\0');
+	if (ctx) {
+		TEST_CHECK(ctx->aiTableOwned == NULL);		// Only the embedded table is not owned
+		gs1_encoder_free(ctx);
+	}
+
+	// ... unless the embedded table is disabled
+	opts.flags = gs1_encoder_iFALLBACK_ON_SYNDICT_ERROR | gs1_encoder_iNO_EMBEDDED;
+	TEST_CHECK(gs1_encoder_init_ex(NULL, &opts) == NULL);
+	TEST_CHECK(status == GS1_ENCODERS_INIT_FAILED_NO_EMBEDDED_TABLE);
+
+	// Installed directly, the table is rejected and released, as is any table it replaces
+	TEST_ASSERT((ctx = gs1_encoder_unit_test_init()) != NULL);
+	assert(ctx);
+	if ((fp = fopen("gs1-syntax-dictionary.txt", "r")) != NULL) {	// When in the working directory
+		fclose(fp);
+		TEST_ASSERT((sd = gs1_loadSyntaxDictionary(ctx, "gs1-syntax-dictionary.txt")) != NULL);
+		gs1_freeDLkeyQualifiers(ctx);
+		TEST_CHECK(gs1_setAItable(ctx, sd));
+		TEST_CHECK(ctx->aiTableOwned == sd);
+	}
+	TEST_ASSERT((sd = gs1_loadSyntaxDictionary(ctx, path)) != NULL);
+	gs1_freeDLkeyQualifiers(ctx);
+	TEST_CHECK(!gs1_setAItable(ctx, sd));
+	TEST_CHECK(ctx->err == err);
+	TEST_CHECK(ctx->aiTable == NULL && ctx->aiTableOwned == NULL);
+	gs1_encoder_free(ctx);
+
+}
+
+
 void test_api_brokenPrefixSyndict(void) {
 
 	const char* const path = "test-syndict-broken-prefix.txt";
@@ -2575,31 +2872,7 @@ void test_api_brokenPrefixSyndict(void) {
 	fputs("210  N6     # CONFLICT\n", fp);	// Shares 2-digit prefix "21" with above; different length
 	fclose(fp);
 
-	{
-		gs1_encoder *ctx;
-		gs1_encoder_init_opts_t opts = {
-			.struct_size		= sizeof(gs1_encoder_init_opts_t),
-			.syntaxDictionary	= path,
-		};
-		ctx = gs1_encoder_init_ex(NULL, &opts);
-		TEST_CHECK(ctx != NULL);	// setAItable falls back to embedded
-		if (ctx) gs1_encoder_free(ctx);
-	}
-
-	// Same entries installed directly: setAItable rejects the table and
-	// falls back to embedded, leaving the specific error reported
-	{
-		gs1_encoder *ctx;
-		struct aiEntry *sd;
-
-		TEST_ASSERT((ctx = gs1_encoder_unit_test_init()) != NULL);
-		assert(ctx);
-		TEST_ASSERT((sd = gs1_loadSyntaxDictionary(ctx, path)) != NULL);
-		gs1_freeDLkeyQualifiers(ctx);
-		TEST_CHECK(gs1_setAItable(ctx, sd));
-		TEST_CHECK(ctx->err == gs1_encoder_eAI_TABLE_BROKEN_PREFIXES_DIFFER_IN_LENGTH);
-		gs1_encoder_free(ctx);
-	}
+	checkRejectedSyndict(path, gs1_encoder_eAI_TABLE_BROKEN_PREFIXES_DIFFER_IN_LENGTH);
 
 	remove(path);
 
@@ -2610,8 +2883,6 @@ void test_api_tooManyDLkeyQualifiersSyndict(void) {
 
 	const char* const path = "test-syndict-dlpkey-limit.txt";
 	FILE *fp;
-	gs1_encoder *ctx;
-	struct aiEntry *sd;
 
 	fp = fopen(path, "w");
 	TEST_ASSERT(fp != NULL);
@@ -2619,15 +2890,7 @@ void test_api_tooManyDLkeyQualifiersSyndict(void) {
 	fputs("8888  ?  N4  dlpkey=10,11,12,13,14,15  # T\n", fp);	// One over MAX_DL_KEY_QUALIFIERS
 	fclose(fp);
 
-	// setAItable rejects the table and falls back to embedded, leaving
-	// the specific error reported
-	TEST_ASSERT((ctx = gs1_encoder_unit_test_init()) != NULL);
-	assert(ctx);
-	TEST_ASSERT((sd = gs1_loadSyntaxDictionary(ctx, path)) != NULL);
-	gs1_freeDLkeyQualifiers(ctx);
-	TEST_CHECK(gs1_setAItable(ctx, sd));
-	TEST_CHECK(ctx->err == gs1_encoder_eTOO_MANY_DL_KEY_QUALIFIERS);
-	gs1_encoder_free(ctx);
+	checkRejectedSyndict(path, gs1_encoder_eTOO_MANY_DL_KEY_QUALIFIERS);
 
 	remove(path);
 

@@ -81,6 +81,7 @@ TEST_LIST = {
      */
     { "api_getVersion", test_api_getVersion },
     { "api_strtok_r", test_api_strtok_r },
+    { "api_formatErrMsg", test_api_formatErrMsg },
     { "api_insertionSort", test_api_insertionSort },
     { "api_instanceSize", test_api_instanceSize },
     { "api_init", test_api_init },
@@ -99,6 +100,7 @@ TEST_LIST = {
     { "api_getters", test_api_getters },
     { "api_dataStr", test_api_dataStr },
     { "api_getAIdataStr", test_api_getAIdataStr },
+    { "api_setAIdataStrConstInput", test_api_setAIdataStrConstInput },
     { "api_getScanData", test_api_getScanData },
     { "api_setScanData", test_api_setScanData },
     { "api_getHRI", test_api_getHRI },
@@ -144,6 +146,7 @@ TEST_LIST = {
     { "ai_rangedAIs", test_ai_rangedAIs },
     { "ai_sortAIs", test_ai_sortAIs },
     { "ai_existsInAIdata", test_ai_existsInAIdata },
+    { "ai_unknownAIsOfUnknownLength", test_ai_unknownAIsOfUnknownLength },
     { "ai_test_ai_checkAIlengthByPrefix", test_ai_checkAIlengthByPrefix },
     { "ai_AItableVsPrefixLength", test_ai_AItableVsPrefixLength },
     { "ai_AItableVsIsFNC1required", test_ai_AItableVsIsFNC1required },

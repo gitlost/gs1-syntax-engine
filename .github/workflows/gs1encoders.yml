@@ -432,9 +432,33 @@ jobs:
               make -C src/c-lib -j "$(nproc)" libstatic \
                 CC=arm-none-eabi-gcc AR=arm-none-eabi-ar EXTRA_CFLAGS="$cpu -mthumb $flags"
               arm-none-eabi-size -t src/c-lib/build/libgs1encoders.a | tail -1
+              # Signed division calls a libgcc routine on cores without a divider, e.g. about 470 B on ARMv6-M
+              if arm-none-eabi-objdump -r src/c-lib/build/libgs1encoders.a |
+                awk '/file format/{f=$1} $2 ~ /^R_ARM_/ && $3 ~ /^__aeabi_idiv(mod)?$/{print f, $3; bad=1} END{exit !bad}'
+              then
+                exit 1
+              fi
+              # Error messages are formatted without the C library's formatted output functions
+              if arm-none-eabi-objdump -r src/c-lib/build/libgs1encoders.a |
+                awk '/file format/{f=$1} $2 ~ /^R_ARM_/ && $3 ~ /printf$/{print f, $3; bad=1} END{exit !bad}'
+              then
+                exit 1
+              fi
               echo '::endgroup::'
             done
           done
+
+          # The library with heap management stubbed out, as for an application that has no heap
+          make -C src/c-lib clean
+          echo '::group::Library without a heap (-mcpu=cortex-m0plus -Os -DNDEBUG)'
+          make -C src/c-lib -j "$(nproc)" libstatic CC=arm-none-eabi-gcc AR=arm-none-eabi-ar \
+            EXTRA_CFLAGS='-mcpu=cortex-m0plus -mthumb -Os -DNDEBUG -DEXCLUDE_SYNTAX_DICTIONARY_LOADER -DGS1_ENCODERS_CUSTOM_HEAP_MANAGEMENT_H=no-heap.h'
+          if arm-none-eabi-objdump -r src/c-lib/build/libgs1encoders.a |
+            awk '/file format/{f=$1} $2 ~ /^R_ARM_/ && $3 ~ /^(malloc|calloc|realloc|free)$/{print f, $3; bad=1} END{exit !bad}'
+          then
+            exit 1
+          fi
+          echo '::endgroup::'
 
           # The unit tests on QEMU's MPS2 boards; ARMv6-M code also runs on the Cortex-M3, which unlike an M0+ tolerates unaligned accesses
           for cfg in \
@@ -874,6 +898,19 @@ jobs:
             exit 1
           fi
           echo 'No writable global data'
+
+      #
+      #  Error messages are formatted by gs1_formatErrMsg, which supports fewer
+      #  conversions than the compilers' printf format checks accept
+      #
+      - name: check error message conversions
+        run: |
+          if grep -HnoE '%[^a-zA-Z%]*[a-zA-Z%]' src/c-lib/tr_*.h |
+            grep -vE ':%(%|c|d|s|\.\*s|\.[0-9]+s)$'
+          then
+            echo 'Conversions unsupported by gs1_formatErrMsg'
+            exit 1
+          fi
 
   ci-abi-check:
 

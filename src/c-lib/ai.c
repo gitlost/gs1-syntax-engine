@@ -117,10 +117,6 @@ bool gs1_setAItable(gs1_encoder* const ctx, struct aiEntry *aiTable) {
 
 	const struct aiEntry *e;
 
-#ifndef EXCLUDE_EMBEDDED_AI_TABLE
-redo:
-#endif
-
 	/*
 	 *  Clear the current AI table
 	 *
@@ -139,17 +135,17 @@ redo:
 	 *  structures with information extracted from the AI table.
 	 *
 	 */
+#ifdef EXCLUDE_EMBEDDED_AI_TABLE
+	assert(aiTable);		// NULL selects the embedded table
+#endif
 	if (aiTable) {
 		ctx->aiTable = aiTable;
 		ctx->aiTableOwned = aiTable;
-	} else {
-#ifndef EXCLUDE_EMBEDDED_AI_TABLE
-		ctx->aiTable = embedded_ai_table;
-#else
-		strcpy(ctx->errMsg, "Embedded AI table is not available");
-		return false;
-#endif
 	}
+#ifndef EXCLUDE_EMBEDDED_AI_TABLE
+	else
+		ctx->aiTable = embedded_ai_table;
+#endif
 
 	ctx->aiTableEntries = 0;
 	for (e = ctx->aiTable; *e->aiFirst; e++)
@@ -175,14 +171,6 @@ redo:
 
 fail:
 
-#ifndef EXCLUDE_EMBEDDED_AI_TABLE
-	if (aiTable) {
-		aiTable = NULL;
-		goto redo;
-	}
-#endif
-
-	// LCOV_EXCL_START: only reachable under EXCLUDE_EMBEDDED_AI_TABLE, since the embedded table cannot fail
 	if (ctx->aiTableOwned) {		// Ownership was taken above, so release it
 #ifndef EXCLUDE_SYNTAX_DICTIONARY_LOADER
 		gs1_freeSyntaxDictionaryEntries(ctx, ctx->aiTableOwned);
@@ -192,7 +180,6 @@ fail:
 	}
 	ctx->aiTable = NULL;
 	return false;
-	// LCOV_EXCL_STOP
 
 }
 
@@ -424,13 +411,19 @@ static inline __ATTR_PURE int compareAIdataTemplate(const void* const needle, co
 	const struct aiDataLookupKey* lookupKey = (const struct aiDataLookupKey*)needle;
 	const struct aiValue* const* aiArray = (const struct aiValue* const*)haystack;
 	const struct aiValue* const ai = aiArray[index];
+	const size_t len = ai->ailen < lookupKey->prefixlen ? ai->ailen : lookupKey->prefixlen;
+	int cmp;
 
 	/*
 	 *  We compare the numeric prefix only and let the validation function
-	 *  take care of the rest.
+	 *  take care of the rest. An AI that is shorter than the prefix and
+	 *  begins it sorts first, as in compareAIPointers.
 	 *
 	 */
-	return strncmp(ai->ai, lookupKey->ai, lookupKey->prefixlen);
+	cmp = memcmp(ai->ai, lookupKey->ai, len);
+	if (cmp != 0 || len == lookupKey->prefixlen)
+		return cmp;
+	return -1;
 
 }
 
@@ -464,18 +457,19 @@ static inline __ATTR_PURE bool validateAIdataTemplate(const void* const needle, 
 /*
  *  Compare function for sorting AI pointers by their lexical value
  *
- *  Comparing only the left operand's ailen is a consistent ordering because
- *  AIs are prefix-free: no AI is a prefix of another, including vivified
- *  unknown AIs whose length is fixed by their two-digit prefix. A prefix pair
- *  of differing lengths would make this asymmetric and break the sort.
+ *  Unknown AIs of differing lengths may share a prefix, e.g. (041) and (0414),
+ *  so a prefix sorts before the AIs that extend it.
  *
  */
 static inline __ATTR_PURE int compareAIPointers(const void* const a, const void* const b) {
 
-	const struct aiValue * const *ai1 = (const struct aiValue * const *)a;
-	const struct aiValue * const *ai2 = (const struct aiValue * const *)b;
+	const struct aiValue * const ai1 = *(const struct aiValue * const *)a;
+	const struct aiValue * const ai2 = *(const struct aiValue * const *)b;
+	const int cmp = memcmp(ai1->ai, ai2->ai, ai1->ailen < ai2->ailen ? ai1->ailen : ai2->ailen);
 
-	return strncmp((*ai1)->ai, (*ai2)->ai, (*ai1)->ailen);
+	if (cmp != 0)
+		return cmp;
+	return (ai1->ailen > ai2->ailen) - (ai1->ailen < ai2->ailen);
 
 }
 
@@ -488,7 +482,7 @@ static inline __ATTR_PURE int compareAIPointers(const void* const a, const void*
  *  itself when matching by a self-referencing pattern.
  *
  */
-bool existsInAIdata(const gs1_encoder* const ctx, const char* const ai, const size_t ailen, const char* const ignoreAI, struct aiValue const **matchedAI) {
+bool gs1_existsInAIdata(const gs1_encoder* const ctx, const char* const ai, const size_t ailen, const char* const ignoreAI, struct aiValue const **matchedAI) {
 
 	size_t prefixlen = 0;
 	struct aiDataLookupKey searchKey;
@@ -557,7 +551,7 @@ void gs1_sortAIs(gs1_encoder* const ctx) {
  *  Validate string between start and end pointers according to rules for an AI
  *
  */
-static size_t validate_ai_val(gs1_encoder* const ctx, const char* const ai, const struct aiEntry* const entry, const char* const start, const char* const end) {
+static size_t validate_ai_val(gs1_encoder* const ctx, const char* const ai, const size_t ailen, const struct aiEntry* const entry, const char* const start, const char* const end) {
 
 	const struct aiComponent *comp;
 	const char *p = start, *r = end;
@@ -568,10 +562,10 @@ static size_t validate_ai_val(gs1_encoder* const ctx, const char* const ai, cons
 	assert(end);
 	assert(end >= start);
 
-	DEBUG_PRINT("  Considering AI (%.*s): %.*s\n", (int)entry->ailen, ai, (int)(r-p), start);
+	DEBUG_PRINT("  Considering AI (%.*s): %.*s\n", (int)ailen, ai, (int)(r-p), start);
 
 	if (p == r) {
-		SET_ERR_V(AI_DATA_IS_EMPTY, (int)entry->ailen, ai);
+		SET_ERR_V(AI_DATA_IS_EMPTY, (int)ailen, ai);
 		return 0;
 	}
 
@@ -590,7 +584,7 @@ static size_t validate_ai_val(gs1_encoder* const ctx, const char* const ai, cons
 			continue;
 
 		if (complen < comp->min) {
-			SET_ERR_V(AI_DATA_HAS_INCORRECT_LENGTH, (int)entry->ailen, ai);
+			SET_ERR_V(AI_DATA_HAS_INCORRECT_LENGTH, (int)ailen, ai);
 			return 0;
 		}
 
@@ -619,12 +613,12 @@ static size_t validate_ai_val(gs1_encoder* const ctx, const char* const ai, cons
 				size_t rem = sizeof(ctx->linterErrMarkup);
 				const size_t errabs = (size_t)(p-start) + errpos;	// Error offset within the whole value
 
-				SET_ERR_V(AI_LINTER_ERROR, (int)entry->ailen, ai, gs1_lint_err_str[err]);
+				SET_ERR_V(AI_LINTER_ERROR, (int)ailen, ai, gs1_lint_err_str[err]);
 				ctx->linterErr = err;
 
 				// "(AI)before|error|after"; errpos stays component-relative for the trailing length
 				m = gs1_buf_append(m, &rem, "(", 1);
-				m = gs1_buf_append(m, &rem, ai, entry->ailen);
+				m = gs1_buf_append(m, &rem, ai, ailen);
 				m = gs1_buf_append(m, &rem, ")", 1);
 				m = gs1_buf_append(m, &rem, start, errabs);
 				m = gs1_buf_append(m, &rem, "|", 1);
@@ -672,25 +666,25 @@ static inline __ATTR_PURE size_t aiEntryMaxLength(const struct aiEntry* const en
  * isn't helpful when the AI is too long
  *
  */
-bool gs1_aiValLengthContentCheck(gs1_encoder* const ctx, const char* const ai, const struct aiEntry* const entry, const char* const aiVal, const size_t vallen) {
+bool gs1_aiValLengthContentCheck(gs1_encoder* const ctx, const char* const ai, const size_t ailen, const struct aiEntry* const entry, const char* const aiVal, const size_t vallen) {
 
 	assert(ctx);
 	assert(entry);
 	assert(aiVal);
 
 	if (vallen < aiEntryMinLength(entry)) {
-		SET_ERR_V(AI_VALUE_IS_TOO_SHORT, (int)entry->ailen, ai);
+		SET_ERR_V(AI_VALUE_IS_TOO_SHORT, (int)ailen, ai);
 		return false;
 	}
 
 	if (vallen > aiEntryMaxLength(entry)) {
-		SET_ERR_V(AI_VALUE_IS_TOO_LONG, (int)entry->ailen, ai);
+		SET_ERR_V(AI_VALUE_IS_TOO_LONG, (int)ailen, ai);
 		return false;
 	}
 
 	// Also forbid data "^" characters at this stage so we don't conflate with FNC1
 	if (memchr(aiVal, '^', vallen) != NULL) {
-		SET_ERR_V(AI_CONTAINS_ILLEGAL_CARAT_CHARACTER, (int)entry->ailen, ai);
+		SET_ERR_V(AI_CONTAINS_ILLEGAL_CARAT_CHARACTER, (int)ailen, ai);
 		return false;
 	}
 
@@ -729,9 +723,10 @@ bool gs1_appendAIvalue(gs1_encoder* const ctx, const aiValueKind_t kind, const s
  * Convert bracketed AI syntax data to regular AI data string with ^ = FNC1
  *
  */
-bool gs1_parseAIdata(gs1_encoder* const ctx, const char* const aiData, char* const dataStr, const size_t dataStrCap) {
+bool gs1_parseAIdata(gs1_encoder* const ctx, const char* const aiData, const size_t aiDataLen, char* const dataStr, const size_t dataStrCap) {
 
 	const char *p = aiData;
+	const char* const end = aiData + aiDataLen;
 	bool fnc1req = true;
 	size_t dataStr_len = 0;
 	size_t outval_len;
@@ -745,16 +740,16 @@ bool gs1_parseAIdata(gs1_encoder* const ctx, const char* const aiData, char* con
 	ctx->linterErr = GS1_LINTER_OK;
 	*ctx->linterErrMarkup = '\0';
 
-	DEBUG_PRINT("\nParsing AI data: %s\n", p);
+	DEBUG_PRINT("\nParsing AI data: %.*s\n", (int)aiDataLen, p);
 
-	while (*p) {
+	while (p < end) {
 
 		const struct aiEntry *entry;
 		const char *outai, *outval, *r, *ai;
 		size_t ailen;
 
 		if (*p++ != '(') goto fail; 			// Expect start of AI
-		if (!(r = strchr(p, ')'))) goto fail;		// Find end of AI
+		if (!(r = memchr(p, ')', (size_t)(end - p)))) goto fail;	// Find end of AI
 		ailen = (size_t)(r-p);
 		entry = gs1_lookupAIentry(ctx, p, ailen);
 		if (entry == NULL) {
@@ -769,16 +764,16 @@ bool gs1_parseAIdata(gs1_encoder* const ctx, const char* const aiData, char* con
 		writeDataStr(p, ailen, &dataStr_len);		// Might be an "unknown AI"
 		fnc1req = entry->fnc1;				// Record whether FNC1 required before next AI
 
-		if (!*++r) goto fail;				// Advance to start of AI value and fail if at end
+		if (++r == end) goto fail;			// Advance to start of AI value and fail if at end
 
 		outval = dataStr + dataStr_len;			// Record the current start of the output value
 
 again:
 
 		p = r;
-		while (*p && *p != '(') p++;			// Next AI or end if no more AIs
+		while (p < end && *p != '(') p++;		// Next AI or end if no more AIs
 
-		if (*p != '\0' && *(p-1) == '\\') {			// This bracket is an escaped data character
+		if (p < end && *(p-1) == '\\') {			// This bracket is an escaped data character
 			writeDataStr(r, (size_t)(p-r-1), &dataStr_len);	// Write up to the escape character
 			writeDataStr("(", 1, &dataStr_len);		// Write the data bracket
 			r = p+1;					// And keep going
@@ -790,7 +785,7 @@ again:
 		// Perform certain checks at parse time, before processing the
 		// components with the linters
 		outval_len = dataStr_len - (size_t)(outval - dataStr);
-		if (!gs1_aiValLengthContentCheck(ctx, ai, entry, outval, outval_len))
+		if (!gs1_aiValLengthContentCheck(ctx, ai, ailen, entry, outval, outval_len))
 			goto fail;
 
 		// Update the AI data
@@ -837,12 +832,34 @@ static __ATTR_PURE size_t aiPredefinedLength(const struct aiEntry *const entry,
 
 
 /*
+ *  The AI that a parser recorded as starting at the given position of the data
+ *  string that it wrote, or NULL if none. The search starts after the previous
+ *  match, since AIs are recorded in the order they are written.
+ *
+ */
+static const struct aiValue* parsedAIvalue(const gs1_encoder* const ctx, const char* const ai, int* const next) {
+
+	int i;
+
+	for (i = *next; i < ctx->numAIs; i++)
+		if (ctx->aiData[i].ai == ai)
+			break;
+	if (i == ctx->numAIs) return NULL;
+
+	*next = i + 1;
+	return &ctx->aiData[i];
+
+}
+
+
+/*
  *  Validate regular AI data ("^...") and optionally extract AIs
  *
  */
 bool gs1_processAIdata(gs1_encoder* const ctx, const char* const dataStr, const bool extractAIs) {
 
 	const char *p;
+	int next = 0;
 
 	assert(ctx);
 	assert(dataStr);
@@ -870,7 +887,8 @@ bool gs1_processAIdata(gs1_encoder* const ctx, const char* const dataStr, const 
 
 		const char *r, *ai;
 		const struct aiEntry *entry;
-		size_t vallen;
+		const struct aiValue *parsed = NULL;
+		size_t ailen, vallen;
 
 		/* Find AI that matches a prefix of our data
 		 *
@@ -888,7 +906,14 @@ bool gs1_processAIdata(gs1_encoder* const ctx, const char* const dataStr, const 
 
 		// Save start of AI for AI data then jump over
 		ai = p;
-		p += entry->ailen;
+		ailen = entry->ailen;
+		if (!extractAIs) {		// Data written by a parser must be read back as it was parsed
+			parsed = parsedAIvalue(ctx, ai, &next);
+			assert(parsed && (entry == &unknownAI || parsed->ailen == ailen));	// Every earlier value was read back at its parsed length
+			if (unlikely(!parsed || (entry != &unknownAI && parsed->ailen != ailen))) goto inconsistent;	// Defensive
+			ailen = parsed->ailen;	// Unknown AIs of unknown length have none in the table
+		}
+		p += ailen;
 
 		// r points to the next FNC1 or end of string...
 		r = p;
@@ -902,18 +927,20 @@ bool gs1_processAIdata(gs1_encoder* const ctx, const char* const dataStr, const 
 		}
 
 		// Validate and return how much was consumed
-		if ((vallen = validate_ai_val(ctx, ai, entry, p, r)) == 0)
+		if ((vallen = validate_ai_val(ctx, ai, ailen, entry, p, r)) == 0)
 			return false;
+		if (unlikely(parsed && parsed->vallen != vallen))	// E.g. a value that differs from its derived length
+			goto inconsistent;
 
 		// Add to the aiData
 		if (extractAIs &&
-		    !gs1_appendAIvalue(ctx, aiValue_aival, entry, ai, entry->ailen, p, (uint16_t)vallen, DL_PATH_ORDER_ATTRIBUTE))
+		    !gs1_appendAIvalue(ctx, aiValue_aival, entry, ai, (uint8_t)ailen, p, (uint16_t)vallen, DL_PATH_ORDER_ATTRIBUTE))
 			return false;
 
 		// After AIs requiring FNC1, we expect to find an FNC1 or be at the end
 		p += vallen;
 		if (entry->fnc1 && *p != '^' && *p != '\0') {
-			SET_ERR_V(AI_DATA_IS_TOO_LONG, (int)entry->ailen, ai);
+			SET_ERR_V(AI_DATA_IS_TOO_LONG, (int)ailen, ai);
 			return false;
 		}
 
@@ -924,6 +951,11 @@ bool gs1_processAIdata(gs1_encoder* const ctx, const char* const dataStr, const 
 	}
 
 	return true;
+
+inconsistent:
+
+	SET_ERR(AI_PARSE_FAILED);
+	return false;
 
 }
 
@@ -965,7 +997,7 @@ static bool validateAImutex(gs1_encoder* const ctx) {
 
 				assert(tok2.len >= MIN_AI_LEN && tok2.len <= MAX_AI_LEN);
 
-				if (!existsInAIdata(ctx, tok2.ptr, tok2.len, ai->ai, &matchedAI))
+				if (!gs1_existsInAIdata(ctx, tok2.ptr, tok2.len, ai->ai, &matchedAI))
 					continue;
 
 				SET_ERR_V(INVALID_AI_PAIRS, ai->ailen, ai->ai, matchedAI->ailen, matchedAI->ai);
@@ -1024,7 +1056,7 @@ static bool validateAIrequisites(gs1_encoder* const ctx) {
 				// All members of a group (e.g. "01+21") must be present
 				tok3 = (gs1_tok_t) { .len = tok2.len };
 				for (more3 = gs1_tokenise(tok2.ptr, '+', &tok3); more3; more3 = gs1_tokenise(NULL, '+', &tok3))
-					if (!existsInAIdata(ctx, tok3.ptr, tok3.len, ai->ai, NULL))
+					if (!gs1_existsInAIdata(ctx, tok3.ptr, tok3.len, ai->ai, NULL))
 						satisfied = false;
 
 				if (satisfied)		// Any wholly satisfied group is sufficient for req
@@ -1095,14 +1127,14 @@ static bool validateDigSigRequiresSerialisedKey(gs1_encoder* const ctx) {
 	assert(ctx);
 	assert(ctx->numAIs <= MAX_AIS);
 
-	if (!existsInAIdata(ctx, "8030", 4, NULL, NULL))
+	if (!gs1_existsInAIdata(ctx, "8030", 4, NULL, NULL))
 		return true;
 
 	for (i = 0; i < sizeof(serialAIs)/sizeof(serialAIs[0]); i++) {
 
 		const struct aiValue *ai = NULL;
 
-		if (existsInAIdata(ctx, serialAIs[i], strlen(serialAIs[i]), NULL, &ai) && ai &&	// Matching entry
+		if (gs1_existsInAIdata(ctx, serialAIs[i], strlen(serialAIs[i]), NULL, &ai) && ai &&	// Matching entry
 		    ai->vallen == aiEntryMinLength(ai->aiEntry)) {
 			SET_ERR_V(SERIAL_NOT_PRESENT, ai->ailen, ai->ai);
 			return false;
@@ -1234,7 +1266,7 @@ static void do_test_existsInAIdata(gs1_encoder* const ctx, const char* const fil
 	ctx->numSortedAIs = 0;
 	TEST_ASSERT(gs1_encoder_setAIdataStr(ctx, dataStr));
 
-	TEST_CHECK((existsInAIdata(ctx, needle, strlen(needle), ignore, (expect != NULL ? &match : NULL))) ^ (!should_succeed));
+	TEST_CHECK((gs1_existsInAIdata(ctx, needle, strlen(needle), ignore, (expect != NULL ? &match : NULL))) ^ (!should_succeed));
 
 	if (expect != NULL) {
 		TEST_ASSERT(match != NULL);
@@ -1243,6 +1275,52 @@ static void do_test_existsInAIdata(gs1_encoder* const ctx, const char* const fil
 	}
 
 }
+
+void test_ai_unknownAIsOfUnknownLength(void) {
+
+	gs1_encoder* ctx;
+	char in[128];
+
+	TEST_ASSERT((ctx = gs1_encoder_unit_test_init()) != NULL);
+	assert(ctx);
+	gs1_encoder_setPermitUnknownAIs(ctx, true);
+
+	// The value may be as long as that of any other AI, and is not counted from the AI itself
+	memcpy(in, "(041)", 5);
+	memset(in + 5, 'A', MAX_AI_VALUE_LEN);
+	in[5 + MAX_AI_VALUE_LEN] = '\0';
+	TEST_ASSERT(gs1_encoder_setAIdataStr(ctx, in));
+	TEST_CHECK(strcmp(gs1_encoder_getAIdataStr(ctx), in) == 0);
+	in[5 + MAX_AI_VALUE_LEN] = 'A';
+	in[6 + MAX_AI_VALUE_LEN] = '\0';
+	TEST_CHECK(!gs1_encoder_setAIdataStr(ctx, in));
+	TEST_CHECK(strcmp(gs1_encoder_getErrMsg(ctx), "AI (041) value is too long") == 0);
+
+#if MAX_DATA >= 32 + MAX_AI_VALUE_LEN	// "https://a/01/12312312312333?041=" then the value
+	{
+		char uri[32 + MAX_AI_VALUE_LEN + 1];
+		memcpy(uri, "https://a/01/12312312312333?041=", 32);
+		memset(uri + 32, 'A', MAX_AI_VALUE_LEN);
+		uri[32 + MAX_AI_VALUE_LEN] = '\0';
+		gs1_encoder_setValidationEnabled(ctx, gs1_encoder_vUNKNOWN_AI_NOT_DL_ATTR, false);
+		TEST_CHECK(gs1_encoder_setDataStr(ctx, uri));
+		gs1_encoder_setValidationEnabled(ctx, gs1_encoder_vUNKNOWN_AI_NOT_DL_ATTR, true);
+	}
+#endif
+
+	// Errors name the AI
+	TEST_CHECK(!gs1_encoder_setAIdataStr(ctx, "(041)X^"));
+	TEST_CHECK(strcmp(gs1_encoder_getErrMsg(ctx), "AI (041) contains illegal ^ character") == 0);
+	TEST_CHECK(!gs1_encoder_setAIdataStr(ctx, "(01)09521234543213|(0414)X|Y"));	// Second "|" is data
+	TEST_CHECK(strncmp(gs1_encoder_getErrMsg(ctx), "AI (0414): ", 11) == 0);
+	TEST_MSG("Got: %s", gs1_encoder_getErrMsg(ctx));
+	TEST_CHECK(strcmp(gs1_encoder_getErrMarkup(ctx), "(0414)X|||Y") == 0);
+	TEST_MSG("Got markup: %s", gs1_encoder_getErrMarkup(ctx));
+
+	gs1_encoder_free(ctx);
+
+}
+
 
 void test_ai_rangedAIs(void) {
 
@@ -1312,6 +1390,7 @@ void test_ai_sortAIs(void) {
 		"(01)12345678901231",
 		"(8020)ABC(400)PO(3103)000123(253)9501101020016(21)SER(17)251231(10)LOT(01)12345678901231(00)123456789012345675",
 		"(91)A(10)LOT(91)A(01)12345678901231(10)LOT(7003)2512312359(01)12345678901231",
+		"(041)X(0414)Y(041)Z(04)W",		// Unknown AIs sharing a prefix
 	};
 	gs1_encoder* ctx;
 	char out[256];
@@ -1320,17 +1399,19 @@ void test_ai_sortAIs(void) {
 
 	TEST_ASSERT((ctx = gs1_encoder_unit_test_init()) != NULL);
 	assert(ctx);
+	gs1_encoder_setPermitUnknownAIs(ctx, true);
 
 	for (i = 0; i < SIZEOF_ARRAY(tests); i++) {
 		TEST_CASE(tests[i]);
 		ctx->numAIs = 0;
 		ctx->numSortedAIs = 0;
-		TEST_ASSERT(gs1_parseAIdata(ctx, tests[i], out, sizeof(out)-1));
+		TEST_ASSERT(gs1_parseAIdata(ctx, tests[i], strlen(tests[i]), out, sizeof(out)-1));
 		gs1_sortAIs(ctx);
 		TEST_CHECK(ctx->numSortedAIs == ctx->numAIs);
 		for (k = 1; k < ctx->numSortedAIs; k++) {
 			const struct aiValue* const a = ctx->sortedAIs[k-1], * const b = ctx->sortedAIs[k];
-			TEST_CHECK(memcmp(a->ai, b->ai, a->ailen < b->ailen ? a->ailen : b->ailen) <= 0);
+			const int cmp = memcmp(a->ai, b->ai, a->ailen < b->ailen ? a->ailen : b->ailen);
+			TEST_CHECK(cmp < 0 || (cmp == 0 && a->ailen <= b->ailen));
 			TEST_MSG("(%.*s) precedes (%.*s)", a->ailen, a->ai, b->ailen, b->ai);
 		}
 	}
@@ -1393,6 +1474,13 @@ void test_ai_existsInAIdata(void) {
 	test_existsInAIdata(false, dataStr3, "80n",  NULL, NULL);
 	test_existsInAIdata(false, dataStr3, "80",   NULL, NULL);
 	test_existsInAIdata(false, dataStr3, "8n",   NULL, NULL);
+
+	gs1_encoder_setPermitUnknownAIs(ctx, true);
+	test_existsInAIdata(true,  "(04)W(041)X",       "041", NULL, "041");	// Unknown AIs sharing a prefix
+	test_existsInAIdata(true,  "(04)W(04)W(041)X",  "041", NULL, "041");
+	test_existsInAIdata(true,  "(041)X(0414)Y",     "041", NULL, "041");
+	test_existsInAIdata(true,  "(04)W(041)X(0414)Y", "04", NULL, "04");
+	test_existsInAIdata(false, "(04)W(0414)Y",      "041", NULL, NULL);
 
 	gs1_encoder_free(ctx);
 
@@ -1605,7 +1693,7 @@ static void do_test_parseAIdata(gs1_encoder* const ctx, const char* const file, 
 
 	ctx->numAIs = 0;
 	ctx->numSortedAIs = 0;
-	TEST_CHECK(gs1_parseAIdata(ctx, aiData, out, sizeof(out)-1) ^ (!should_succeed));
+	TEST_CHECK(gs1_parseAIdata(ctx, aiData, strlen(aiData), out, sizeof(out)-1) ^ (!should_succeed));
 	TEST_MSG("Given: %s; Got: %s; Expected: %s; Err: %s", aiData, out, expect, ctx->errMsg);
 	TEST_CHECK(ctx->err == expect_err);
 	TEST_MSG("Given: %s; Expected err: %d; Got err: %d (%s)", aiData, expect_err, ctx->err, ctx->errMsg);
@@ -1715,7 +1803,7 @@ void test_ai_parseAIdata(void) {
 
 		ctx->numAIs = 0;
 		ctx->numSortedAIs = 0;
-		TEST_CHECK(gs1_parseAIdata(ctx, inbuf, outbuf, sizeof(outbuf)-1));	// Exactly 64 AIs
+		TEST_CHECK(gs1_parseAIdata(ctx, inbuf, strlen(inbuf), outbuf, sizeof(outbuf)-1));	// Exactly 64 AIs
 
 		// One more AI pushes over the limit
 		*ip++ = '('; *ip++ = '9'; *ip++ = '9'; *ip++ = ')';
@@ -1724,7 +1812,7 @@ void test_ai_parseAIdata(void) {
 
 		ctx->numAIs = 0;
 		ctx->numSortedAIs = 0;
-		TEST_CHECK(!gs1_parseAIdata(ctx, inbuf, outbuf, sizeof(outbuf)-1));	// 65 AIs, too many
+		TEST_CHECK(!gs1_parseAIdata(ctx, inbuf, strlen(inbuf), outbuf, sizeof(outbuf)-1));	// 65 AIs, too many
 		TEST_CHECK(ctx->err == gs1_encoder_eTOO_MANY_AIS);
 	}
 
@@ -1736,7 +1824,7 @@ void test_ai_parseAIdata(void) {
 		memset(buf, '#', sizeof(buf));			// Canary beyond the cap
 		ctx->numAIs = 0;
 		ctx->numSortedAIs = 0;
-		TEST_CHECK(!gs1_parseAIdata(ctx, "(99)ABCDEFGHIJ", buf, 5));	// Output exceeds cap
+		TEST_CHECK(!gs1_parseAIdata(ctx, "(99)ABCDEFGHIJ", strlen("(99)ABCDEFGHIJ"), buf, 5));	// Output exceeds cap
 		TEST_CHECK(ctx->err == gs1_encoder_eDATA_TOO_LONG);
 		for (k = 6; k < sizeof(buf); k++)
 			if (buf[k] != '#') clobbered++;
@@ -1761,7 +1849,7 @@ static void test_linters(gs1_encoder* const ctx, const char* const aiData, gs1_l
 
 	ctx->numAIs = 0;
 	ctx->numSortedAIs = 0;
-	TEST_CHECK(gs1_parseAIdata(ctx, aiData, out, sizeof(out)-1) || ctx->linterErr != GS1_LINTER_OK);
+	TEST_CHECK(gs1_parseAIdata(ctx, aiData, strlen(aiData), out, sizeof(out)-1) || ctx->linterErr != GS1_LINTER_OK);
 	gs1_sortAIs(ctx);
 	TEST_MSG("Parse failed for non-linter reasons. Err: %s", ctx->errMsg);
 
@@ -2173,7 +2261,7 @@ static void do_test_validateAIs(gs1_encoder* const ctx, const char* const file, 
 
 	ctx->numAIs = 0;
 	ctx->numSortedAIs = 0;
-	TEST_CHECK((ret = gs1_parseAIdata(ctx, aiData, out, sizeof(out)-1)) == true);
+	TEST_CHECK((ret = gs1_parseAIdata(ctx, aiData, strlen(aiData), out, sizeof(out)-1)) == true);
 	TEST_MSG("Parse failed for non-pair validation reasons. Err: %s", ctx->errMsg);
 	if (!ret)
 		return;
@@ -2332,6 +2420,13 @@ void test_ai_predefinedLength(void) {
 		TEST_CHECK(strcmp(gs1_encoder_getAIdataStr(ctx), "(23)1231(10)A") == 0);
 		TEST_CHECK(gs1_encoder_setDataStr(ctx, "^241234567890123456789010A"));	// sum(max)=20
 		TEST_CHECK(strcmp(gs1_encoder_getAIdataStr(ctx), "(24)12345678901234567890(10)A") == 0);
+		TEST_CHECK(!gs1_encoder_setAIdataStr(ctx, "(23)1(10)123"));		// Formula=4, so would be read back as (23)1101 (23)
+		TEST_CHECK(ctx->err == gs1_encoder_eAI_PARSE_FAILED);
+		TEST_CHECK( gs1_encoder_setAIdataStr(ctx, "(10)A(23)1"));		// Short of the formula, but at the end
+		gs1_encoder_setPermitUnknownAIs(ctx, true);
+		TEST_CHECK(!gs1_encoder_setAIdataStr(ctx, "(23)0004(10)ABC"));		// Formula=2, so "04" would be an unknown AI
+		TEST_CHECK(ctx->err == gs1_encoder_eAI_PARSE_FAILED);
+		TEST_CHECK( gs1_encoder_setAIdataStr(ctx, "(23)00(041)X"));
 		gs1_encoder_free(ctx);
 	}
 
@@ -2375,6 +2470,9 @@ void test_ai_validateAIs(void) {
 	test_validateAIs(INSTANCES_OF_AI_HAVE_DIFFERENT_VALUES, validateAIrepeats, "(89)ABC(89)XYZ(89)XYZ");
 	test_validateAIs(INSTANCES_OF_AI_HAVE_DIFFERENT_VALUES, validateAIrepeats, "(89)ABC(89)AB(89)ABC");
 	test_validateAIs(INSTANCES_OF_AI_HAVE_DIFFERENT_VALUES, validateAIrepeats, "(89)ABC(89)ABCD(89)ABC");
+	test_validateAIs(OK, validateAIrepeats, "(041)X(0414)Y(041)X");
+	test_validateAIs(INSTANCES_OF_AI_HAVE_DIFFERENT_VALUES, validateAIrepeats, "(041)X(0414)Y(041)Z");
+	test_validateAIs(INSTANCES_OF_AI_HAVE_DIFFERENT_VALUES, validateAIrepeats, "(0414)Y(041)X(04)W(041)Z");
 
 
 	/*
