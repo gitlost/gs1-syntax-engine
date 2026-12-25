@@ -11,7 +11,7 @@ if(NOT CMAKE_CONFIGURATION_TYPES AND NOT CMAKE_BUILD_TYPE)
    set(CMAKE_BUILD_TYPE Release)
 endif()
 
-set(gs1encoders_SRCS 
+set(gs1encoders_SRCS
     ai.c
     dl.c
     gs1encoders.c
@@ -31,6 +31,7 @@ set(gs1encoders_SRCS
     syntax/lint_hasnondigit.c
     syntax/lint_hh.c
     syntax/lint_hhmi.c
+    syntax/lint_hhmi9999.c
     syntax/lint_hyphen.c
     syntax/lint_iban.c
     syntax/lint_importeridx.c

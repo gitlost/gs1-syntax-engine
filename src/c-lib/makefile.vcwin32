@@ -15,7 +15,7 @@ OBJS1 = ai.obj dl.obj gs1encoders.obj scandata.obj syn.obj
 OBJS2 = syntax\gs1syntaxdictionary.obj syntax\lint_couponcode.obj syntax\lint_couponposoffer.obj syntax\lint_cset39.obj
 OBJS3 = syntax\lint_cset64.obj syntax\lint_cset82.obj syntax\lint_csetnumeric.obj syntax\lint_csumalpha.obj
 OBJS4 = syntax\lint_csum.obj syntax\lint_gcppos1.obj syntax\lint_gcppos2.obj syntax\lint_hasnondigit.obj
-OBJS5 = syntax\lint_hh.obj syntax\lint_hhmi.obj syntax\lint_hyphen.obj syntax\lint_iban.obj
+OBJS5 = syntax\lint_hh.obj syntax\lint_hhmi.obj syntax\lint_hhmi9999.obj syntax\lint_hyphen.obj syntax\lint_iban.obj
 OBJS6 = syntax\lint_importeridx.obj syntax\lint_iso3166999.obj syntax\lint_iso3166alpha2.obj syntax\lint_iso3166.obj
 OBJS7 = syntax\lint_iso4217.obj syntax\lint_iso5218.obj syntax\lint_latitude.obj syntax\lint_longitude.obj
 OBJS8 = syntax\lint_mediatype.obj syntax\lint_mi.obj syntax\lint_nonzero.obj syntax\lint_nozeroprefix.obj
@@ -86,6 +86,9 @@ syntax\lint_hh.obj: $(LINT_INCS)
 	$(CC) /c /Fo"$*.obj" $(CFLAGS) $*.c
 
 syntax\lint_hhmi.obj: $(LINT_INCS)
+	$(CC) /c /Fo"$*.obj" $(CFLAGS) $*.c
+
+syntax\lint_hhmi9999.obj: $(LINT_INCS)
 	$(CC) /c /Fo"$*.obj" $(CFLAGS) $*.c
 
 syntax\lint_hyphen.obj: $(LINT_INCS)
